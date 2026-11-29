@@ -64,6 +64,9 @@ static const enum AVPixelFormat h263_hwaccel_pixfmt_list_420[] = {
 #endif
 #if CONFIG_MPEG4_ENVIDEO_HWACCEL
     AV_PIX_FMT_ENVIDEO,
+#if CONFIG_LIBDRM
+    AV_PIX_FMT_DRM_PRIME,
+#endif
 #endif
     AV_PIX_FMT_YUV420P,
     AV_PIX_FMT_NONE
@@ -679,6 +682,9 @@ static const AVCodecHWConfigInternal *const h263_hw_config_list[] = {
 #endif
 #if CONFIG_MPEG4_ENVIDEO_HWACCEL
     HWACCEL_ENVIDEO(mpeg4),
+#if CONFIG_LIBDRM
+    HWACCEL_ENVIDEO_DRM(mpeg4),
+#endif
 #endif
     NULL
 };

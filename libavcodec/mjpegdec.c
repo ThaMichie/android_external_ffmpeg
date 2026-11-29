@@ -753,6 +753,9 @@ int ff_mjpeg_decode_sof(MJpegDecodeContext *s)
             enum AVPixelFormat pix_fmts[] = {
 #if CONFIG_MJPEG_ENVIDEO_HWACCEL
                 AV_PIX_FMT_ENVIDEO,
+#if CONFIG_LIBDRM
+                AV_PIX_FMT_DRM_PRIME,
+#endif
 #endif
 #if CONFIG_MJPEG_NVDEC_HWACCEL
                 AV_PIX_FMT_CUDA,
@@ -2986,6 +2989,9 @@ const FFCodec ff_mjpeg_decoder = {
     .hw_configs     = (const AVCodecHWConfigInternal *const []) {
 #if CONFIG_MJPEG_ENVIDEO_HWACCEL
                         HWACCEL_ENVIDEO(mjpeg),
+#if CONFIG_LIBDRM
+                        HWACCEL_ENVIDEO_DRM(mjpeg),
+#endif
 #endif
 #if CONFIG_MJPEG_NVDEC_HWACCEL
                         HWACCEL_NVDEC(mjpeg),

@@ -1133,6 +1133,9 @@ const FFCodec ff_h264_decoder = {
 #endif
 #if CONFIG_H264_ENVIDEO_HWACCEL
                                HWACCEL_ENVIDEO(h264),
+#if CONFIG_LIBDRM
+                               HWACCEL_ENVIDEO_DRM(h264),
+#endif
 #endif
 #if CONFIG_H264_NVDEC_HWACCEL
                                HWACCEL_NVDEC(h264),

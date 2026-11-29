@@ -59,7 +59,100 @@ static void envideo_shared_free(AVRefStructOpaque opaque, void *obj) {
         envideo_channel_destroy(shared->channel);
     }
 
+    av_buffer_unref(&shared->drm_frames_ref);
     av_buffer_unref(&shared->hw_device_ref);
+}
+
+/*
+ * DRM PRIME output (HWACCEL_ENVIDEO_DRM): the application gives a DRM device and gets
+ * AV_PIX_FMT_DRM_PRIME frames, as from other decoders that output dma-bufs. Decoding
+ * itself is unchanged: an envideo device and frames context of our own back the
+ * decoder's pictures, and each output frame is mapped to DRM PRIME on its way out
+ * (envideo_drm_post_process), keeping the decoded picture alive as long as the mapping.
+ */
+static int envideo_setup_drm_output(AVCodecContext *avctx, FFEnvideoDecodeContextShared *s) {
+    AVBufferRef *device_ref = NULL, *frames_ref = NULL;
+    AVHWFramesContext *frames_ctx;
+    int err;
+
+    err = av_hwdevice_ctx_create(&device_ref, AV_HWDEVICE_TYPE_ENVIDEO, NULL, NULL, 0);
+    if (err < 0)
+        goto fail;
+
+    frames_ref = av_hwframe_ctx_alloc(device_ref);
+    if (!frames_ref) {
+        err = AVERROR(ENOMEM);
+        goto fail;
+    }
+
+    err = ff_envideo_frame_params(avctx, frames_ref);
+    if (err < 0)
+        goto fail;
+
+    frames_ctx = (AVHWFramesContext *)frames_ref->data;
+    if (avctx->extra_hw_frames > 0)
+        frames_ctx->initial_pool_size += avctx->extra_hw_frames;
+
+    err = av_hwframe_ctx_init(frames_ref);
+    if (err < 0)
+        goto fail;
+
+    err = av_hwframe_ctx_create_derived(&s->drm_frames_ref, AV_PIX_FMT_DRM_PRIME,
+                                        avctx->hw_device_ctx, frames_ref, AV_HWFRAME_MAP_READ);
+    if (err < 0)
+        goto fail;
+
+    /* The decoder's pictures come from our frames context */
+    avctx->hw_frames_ctx = frames_ref;
+    av_buffer_unref(&device_ref);
+
+    av_log(avctx, AV_LOG_VERBOSE, "envideo: DRM PRIME output\n");
+    return 0;
+
+fail:
+    av_log(avctx, AV_LOG_ERROR, "envideo: failed to set up DRM PRIME output: %s\n", av_err2str(err));
+    av_buffer_unref(&s->drm_frames_ref);
+    av_buffer_unref(&frames_ref);
+    av_buffer_unref(&device_ref);
+    return err;
+}
+
+static int envideo_drm_post_process(void *logctx, AVFrame *frame) {
+    FrameDecodeData        *fdd = (FrameDecodeData *)frame->private_ref;
+    FFEnvideoDecodeFrame    *tf = fdd->hwaccel_priv;
+    FFEnvideoDecodeContextShared *s = tf->ctx->shared;
+    AVFrame *drm;
+    int err;
+
+    drm = av_frame_alloc();
+    if (!drm)
+        return AVERROR(ENOMEM);
+
+    drm->format        = AV_PIX_FMT_DRM_PRIME;
+    drm->hw_frames_ctx = av_buffer_ref(s->drm_frames_ref);
+    if (!drm->hw_frames_ctx) {
+        err = AVERROR(ENOMEM);
+        goto fail;
+    }
+
+    /* Waits for the decode, and keeps a reference to the decoded frame */
+    err = av_hwframe_map(drm, frame, AV_HWFRAME_MAP_READ);
+    if (err < 0)
+        goto fail;
+
+    err = av_frame_copy_props(drm, frame);
+    if (err < 0)
+        goto fail;
+
+    av_frame_unref(frame);
+    av_frame_move_ref(frame, drm);
+    av_frame_free(&drm);
+    return 0;
+
+fail:
+    av_log(logctx, AV_LOG_ERROR, "envideo: failed to map the frame to DRM PRIME: %s\n", av_err2str(err));
+    av_frame_free(&drm);
+    return err;
 }
 
 int ff_envideo_alloc_shared(FFEnvideoDecodeContext *ctx) {
@@ -74,6 +167,14 @@ int ff_envideo_decode_init(AVCodecContext *avctx, FFEnvideoDecodeContext *ctx) {
     AVEnvideoDeviceContext *device_ctx;
     EnvideoDeviceInfo dev_info;
     int err;
+
+    /* Set up through a DRM device: DRM PRIME output (HWACCEL_ENVIDEO_DRM) */
+    if (!avctx->hw_frames_ctx && avctx->hw_device_ctx &&
+        ((AVHWDeviceContext *)avctx->hw_device_ctx->data)->type == AV_HWDEVICE_TYPE_DRM) {
+        err = envideo_setup_drm_output(avctx, s);
+        if (err < 0)
+            goto fail;
+    }
 
     err = ff_decode_get_hw_frames_ctx(avctx, AV_HWDEVICE_TYPE_ENVIDEO);
     if (err < 0)
@@ -111,6 +212,9 @@ int ff_envideo_decode_init(AVCodecContext *avctx, FFEnvideoDecodeContext *ctx) {
     return 0;
 
 fail:
+    /* Don't leave our frames context behind for a software fallback */
+    if (s->drm_frames_ref)
+        av_buffer_unref(&avctx->hw_frames_ctx);
     ff_envideo_decode_uninit(avctx, ctx);
     return err;
 }
@@ -222,6 +326,8 @@ int ff_envideo_start_frame(AVCodecContext *avctx, AVFrame *frame, bool second_fi
         } else {
             fdd->hwaccel_priv      = tf;
             fdd->hwaccel_priv_free = envideo_fdd_priv_free;
+            if (sc->drm_frames_ref)
+                fdd->post_process  = envideo_drm_post_process;
 
             tf->ctx = ctx;
         }

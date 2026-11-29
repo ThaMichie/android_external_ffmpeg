@@ -4101,6 +4101,9 @@ const FFCodec ff_mpeg4_decoder = {
     .hw_configs            = (const AVCodecHWConfigInternal *const []) {
 #if CONFIG_MPEG4_ENVIDEO_HWACCEL
                                HWACCEL_ENVIDEO(mpeg4),
+#if CONFIG_LIBDRM
+                               HWACCEL_ENVIDEO_DRM(mpeg4),
+#endif
 #endif
 #if CONFIG_MPEG4_NVDEC_HWACCEL
                                HWACCEL_NVDEC(mpeg4),

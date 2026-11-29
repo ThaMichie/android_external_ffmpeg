@@ -81,6 +81,10 @@ void ff_hwaccel_uninit(AVCodecContext *avctx);
     HW_CONFIG_HWACCEL(1, 1, 0, D3D12,        D3D12VA,      ff_ ## codec ## _d3d12va_hwaccel)
 #define HWACCEL_ENVIDEO(codec) \
     HW_CONFIG_HWACCEL(1, 1, 0, ENVIDEO,      ENVIDEO,      ff_ ## codec ## _envideo_hwaccel)
+/* The envideo hwaccel with DRM PRIME output, for applications that display frames
+ * through DRM (dma-bufs): set up with a DRM device, see ff_envideo_decode_init() */
+#define HWACCEL_ENVIDEO_DRM(codec) \
+    HW_CONFIG_HWACCEL(1, 0, 0, DRM_PRIME,    DRM,          ff_ ## codec ## _envideo_hwaccel)
 
 #define HW_CONFIG_ENCODER(device, frames, ad_hoc, format, device_type_) \
     &(const AVCodecHWConfigInternal) { \

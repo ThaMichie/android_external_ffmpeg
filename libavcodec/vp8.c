@@ -188,6 +188,9 @@ static enum AVPixelFormat get_pixel_format(VP8Context *s)
 #endif
 #if CONFIG_VP8_ENVIDEO_HWACCEL
         AV_PIX_FMT_ENVIDEO,
+#if CONFIG_LIBDRM
+        AV_PIX_FMT_DRM_PRIME,
+#endif
 #endif
         AV_PIX_FMT_YUV420P,
         AV_PIX_FMT_NONE,
@@ -2982,6 +2985,9 @@ const FFCodec ff_vp8_decoder = {
 #endif
 #if CONFIG_VP8_ENVIDEO_HWACCEL
                                HWACCEL_ENVIDEO(vp8),
+#if CONFIG_LIBDRM
+                               HWACCEL_ENVIDEO_DRM(vp8),
+#endif
 #endif
                                NULL
                            },

@@ -167,7 +167,7 @@ static int update_size(AVCodecContext *avctx, int w, int h)
 #define HWACCEL_MAX (CONFIG_VP9_DXVA2_HWACCEL + \
                      CONFIG_VP9_D3D11VA_HWACCEL * 2 + \
                      CONFIG_VP9_D3D12VA_HWACCEL + \
-                     CONFIG_VP9_ENVIDEO_HWACCEL + \
+                     CONFIG_VP9_ENVIDEO_HWACCEL * (1 + CONFIG_LIBDRM) + \
                      CONFIG_VP9_NVDEC_HWACCEL + \
                      CONFIG_VP9_VAAPI_HWACCEL + \
                      CONFIG_VP9_VDPAU_HWACCEL + \
@@ -202,6 +202,9 @@ static int update_size(AVCodecContext *avctx, int w, int h)
 #endif
 #if CONFIG_VP9_ENVIDEO_HWACCEL
             *fmtp++ = AV_PIX_FMT_ENVIDEO;
+#if CONFIG_LIBDRM
+            *fmtp++ = AV_PIX_FMT_DRM_PRIME;
+#endif
 #endif
 #if CONFIG_VP9_NVDEC_HWACCEL
             *fmtp++ = AV_PIX_FMT_CUDA;
@@ -222,6 +225,9 @@ static int update_size(AVCodecContext *avctx, int w, int h)
         case AV_PIX_FMT_YUV420P12:
 #if CONFIG_VP9_ENVIDEO_HWACCEL
             *fmtp++ = AV_PIX_FMT_ENVIDEO;
+#if CONFIG_LIBDRM
+            *fmtp++ = AV_PIX_FMT_DRM_PRIME;
+#endif
 #endif
 #if CONFIG_VP9_NVDEC_HWACCEL
             *fmtp++ = AV_PIX_FMT_CUDA;
@@ -1954,6 +1960,9 @@ const FFCodec ff_vp9_decoder = {
 #endif
 #if CONFIG_VP9_ENVIDEO_HWACCEL
                                HWACCEL_ENVIDEO(vp9),
+#if CONFIG_LIBDRM
+                               HWACCEL_ENVIDEO_DRM(vp9),
+#endif
 #endif
 #if CONFIG_VP9_NVDEC_HWACCEL
                                HWACCEL_NVDEC(vp9),

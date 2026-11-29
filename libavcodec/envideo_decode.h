@@ -57,6 +57,9 @@ typedef struct FFEnvideoDecodeFrame {
 
 typedef struct FFEnvideoDecodeContextShared {
     AVBufferRef *hw_device_ref;
+
+    /* DRM PRIME output: frames context of the output frames, derived from ours */
+    AVBufferRef *drm_frames_ref;
     AVEnvideoJobPool pool;
 
     bool is_tegra;

@@ -65,6 +65,9 @@ static const enum AVPixelFormat vc1_hwaccel_pixfmt_list_420[] = {
 #endif
 #if CONFIG_VC1_ENVIDEO_HWACCEL
     AV_PIX_FMT_ENVIDEO,
+#if CONFIG_LIBDRM
+    AV_PIX_FMT_DRM_PRIME,
+#endif
 #endif
 #if CONFIG_VC1_NVDEC_HWACCEL
     AV_PIX_FMT_CUDA,
@@ -1419,6 +1422,9 @@ const FFCodec ff_vc1_decoder = {
 #endif
 #if CONFIG_VC1_ENVIDEO_HWACCEL
                         HWACCEL_ENVIDEO(vc1),
+#if CONFIG_LIBDRM
+                        HWACCEL_ENVIDEO_DRM(vc1),
+#endif
 #endif
 #if CONFIG_VC1_NVDEC_HWACCEL
                         HWACCEL_NVDEC(vc1),
@@ -1461,6 +1467,9 @@ const FFCodec ff_wmv3_decoder = {
 #endif
 #if CONFIG_WMV3_ENVIDEO_HWACCEL
                         HWACCEL_ENVIDEO(wmv3),
+#if CONFIG_LIBDRM
+                        HWACCEL_ENVIDEO_DRM(wmv3),
+#endif
 #endif
 #if CONFIG_WMV3_NVDEC_HWACCEL
                         HWACCEL_NVDEC(wmv3),

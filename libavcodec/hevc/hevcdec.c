@@ -565,7 +565,7 @@ static enum AVPixelFormat get_format(HEVCContext *s, const HEVCSPS *sps)
 #define HWACCEL_MAX (CONFIG_HEVC_DXVA2_HWACCEL + \
                      CONFIG_HEVC_D3D11VA_HWACCEL * 2 + \
                      CONFIG_HEVC_D3D12VA_HWACCEL + \
-                     CONFIG_HEVC_ENVIDEO_HWACCEL + \
+                     CONFIG_HEVC_ENVIDEO_HWACCEL * (1 + CONFIG_LIBDRM) + \
                      CONFIG_HEVC_NVDEC_HWACCEL + \
                      CONFIG_HEVC_VAAPI_HWACCEL + \
                      CONFIG_HEVC_VIDEOTOOLBOX_HWACCEL + \
@@ -593,6 +593,9 @@ static enum AVPixelFormat get_format(HEVCContext *s, const HEVCSPS *sps)
 #endif
 #if CONFIG_HEVC_ENVIDEO_HWACCEL
         *fmt++ = AV_PIX_FMT_ENVIDEO;
+#if CONFIG_LIBDRM
+        *fmt++ = AV_PIX_FMT_DRM_PRIME;
+#endif
 #endif
 #if CONFIG_HEVC_VAAPI_HWACCEL
         *fmt++ = AV_PIX_FMT_VAAPI;
@@ -623,6 +626,9 @@ static enum AVPixelFormat get_format(HEVCContext *s, const HEVCSPS *sps)
 #endif
 #if CONFIG_HEVC_ENVIDEO_HWACCEL
         *fmt++ = AV_PIX_FMT_ENVIDEO;
+#if CONFIG_LIBDRM
+        *fmt++ = AV_PIX_FMT_DRM_PRIME;
+#endif
 #endif
 #if CONFIG_HEVC_VAAPI_HWACCEL
         *fmt++ = AV_PIX_FMT_VAAPI;
@@ -643,6 +649,9 @@ static enum AVPixelFormat get_format(HEVCContext *s, const HEVCSPS *sps)
     case AV_PIX_FMT_YUV444P:
 #if CONFIG_HEVC_ENVIDEO_HWACCEL
         *fmt++ = AV_PIX_FMT_ENVIDEO;
+#if CONFIG_LIBDRM
+        *fmt++ = AV_PIX_FMT_DRM_PRIME;
+#endif
 #endif
 #if CONFIG_HEVC_VAAPI_HWACCEL
         *fmt++ = AV_PIX_FMT_VAAPI;
@@ -664,6 +673,9 @@ static enum AVPixelFormat get_format(HEVCContext *s, const HEVCSPS *sps)
     case AV_PIX_FMT_YUV422P10LE:
 #if CONFIG_HEVC_ENVIDEO_HWACCEL
         *fmt++ = AV_PIX_FMT_ENVIDEO;
+#if CONFIG_LIBDRM
+        *fmt++ = AV_PIX_FMT_DRM_PRIME;
+#endif
 #endif
 #if CONFIG_HEVC_VAAPI_HWACCEL
        *fmt++ = AV_PIX_FMT_VAAPI;
@@ -687,6 +699,9 @@ static enum AVPixelFormat get_format(HEVCContext *s, const HEVCSPS *sps)
     case AV_PIX_FMT_YUV444P12:
 #if CONFIG_HEVC_ENVIDEO_HWACCEL
         *fmt++ = AV_PIX_FMT_ENVIDEO;
+#if CONFIG_LIBDRM
+        *fmt++ = AV_PIX_FMT_DRM_PRIME;
+#endif
 #endif
 #if CONFIG_HEVC_VAAPI_HWACCEL
        *fmt++ = AV_PIX_FMT_VAAPI;
@@ -704,6 +719,9 @@ static enum AVPixelFormat get_format(HEVCContext *s, const HEVCSPS *sps)
     case AV_PIX_FMT_YUV422P12:
 #if CONFIG_HEVC_ENVIDEO_HWACCEL
         *fmt++ = AV_PIX_FMT_ENVIDEO;
+#if CONFIG_LIBDRM
+        *fmt++ = AV_PIX_FMT_DRM_PRIME;
+#endif
 #endif
 #if CONFIG_HEVC_VAAPI_HWACCEL
        *fmt++ = AV_PIX_FMT_VAAPI;
@@ -4291,6 +4309,9 @@ const FFCodec ff_hevc_decoder = {
 #endif
 #if CONFIG_HEVC_ENVIDEO_HWACCEL
                                HWACCEL_ENVIDEO(hevc),
+#if CONFIG_LIBDRM
+                               HWACCEL_ENVIDEO_DRM(hevc),
+#endif
 #endif
 #if CONFIG_HEVC_NVDEC_HWACCEL
                                HWACCEL_NVDEC(hevc),

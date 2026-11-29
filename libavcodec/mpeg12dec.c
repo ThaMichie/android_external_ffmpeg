@@ -790,6 +790,9 @@ static av_cold int mpeg_decode_init(AVCodecContext *avctx)
 static const enum AVPixelFormat mpeg1_hwaccel_pixfmt_list_420[] = {
 #if CONFIG_MPEG1_ENVIDEO_HWACCEL
     AV_PIX_FMT_ENVIDEO,
+#if CONFIG_LIBDRM
+    AV_PIX_FMT_DRM_PRIME,
+#endif
 #endif
 #if CONFIG_MPEG1_NVDEC_HWACCEL
     AV_PIX_FMT_CUDA,
@@ -826,6 +829,9 @@ static const enum AVPixelFormat mpeg2_hwaccel_pixfmt_list_420[] = {
 #endif
 #if CONFIG_MPEG2_ENVIDEO_HWACCEL
     AV_PIX_FMT_ENVIDEO,
+#if CONFIG_LIBDRM
+    AV_PIX_FMT_DRM_PRIME,
+#endif
 #endif
     AV_PIX_FMT_YUV420P,
     AV_PIX_FMT_NONE
@@ -2653,6 +2659,9 @@ const FFCodec ff_mpeg1video_decoder = {
     .hw_configs            = (const AVCodecHWConfigInternal *const []) {
 #if CONFIG_MPEG1_ENVIDEO_HWACCEL
                                HWACCEL_ENVIDEO(mpeg1),
+#if CONFIG_LIBDRM
+                               HWACCEL_ENVIDEO_DRM(mpeg1),
+#endif
 #endif
 #if CONFIG_MPEG1_NVDEC_HWACCEL
                                HWACCEL_NVDEC(mpeg1),
@@ -2727,6 +2736,9 @@ const FFCodec ff_mpeg2video_decoder = {
 #endif
 #if CONFIG_MPEG2_ENVIDEO_HWACCEL
                         HWACCEL_ENVIDEO(mpeg1),
+#if CONFIG_LIBDRM
+                        HWACCEL_ENVIDEO_DRM(mpeg1),
+#endif
 #endif
 #if CONFIG_MPEG2_NVDEC_HWACCEL
                         HWACCEL_NVDEC(mpeg2),
