@@ -61,8 +61,11 @@ static void envideo_dev_uninit(AVHWDeviceContext *ctx) {
 
     av_log(ctx, AV_LOG_DEBUG, "Deinitializing envideo device\n");
 
-    av_envideo_job_pool_uninit(&priv->copy_pool);
-    envideo_channel_destroy(priv->copy_channel);
+    if (priv->copy_channel) {
+        av_envideo_job_pool_uninit(&priv->copy_pool);
+        envideo_channel_destroy(priv->copy_channel);
+        priv->copy_channel = NULL;
+    }
 
     envideo_device_destroy(hwctx->device);
 }
@@ -75,9 +78,18 @@ static int envideo_dev_init(AVHWDeviceContext *ctx) {
 
     av_log(ctx, AV_LOG_DEBUG, "Initializing envideo device\n");
 
+    /*
+     * Frame transfers use the GPU copy engine when there is one. Without it
+     * (e.g. Tegra on mainline Linux, where the multimedia engines are driven
+     * through tegra-drm and the GPU by nouveau), frames are mapped to the CPU
+     * and transfers are done there.
+     */
     err = envideo_channel_create(hwctx->device, &priv->copy_channel, EnvideoEngine_Copy);
-    if (err)
-        goto fail;
+    if (err) {
+        av_log(ctx, AV_LOG_VERBOSE, "No copy engine (%#x), transferring frames on the CPU\n", err);
+        priv->copy_channel = NULL;
+        return 0;
+    }
 
 #define COPY_CMDBUF_SIZE 0x1000
     err = av_envideo_job_pool_init(&priv->copy_pool, hwctx->device, priv->copy_channel,
@@ -85,6 +97,8 @@ static int envideo_dev_init(AVHWDeviceContext *ctx) {
                                    EnvideoMap_CpuWriteCombine | EnvideoMap_GpuUncacheable |
                                    EnvideoMap_LocationHost    | EnvideoMap_UsageCmdbuf,
                                    0, COPY_CMDBUF_SIZE);
+    if (err < 0)
+        goto fail;
 
     return 0;
 
@@ -159,8 +173,10 @@ static AVBufferRef *envideo_pool_alloc(void *opaque, size_t size) {
     if (!frame)
         goto fail;
 
+    /* Without a copy engine, frames are transferred by the CPU and need a CPU mapping */
     err = envideo_map_create(hwctx->device, &frame->map, size, ENVIDEO_MAP_ALIGN,
-                             EnvideoMap_CpuUnmapped    | EnvideoMap_GpuCacheable |
+                             (priv->copy_channel ? EnvideoMap_CpuUnmapped : EnvideoMap_CpuWriteCombine) |
+                             EnvideoMap_GpuCacheable   |
                              EnvideoMap_LocationDevice | EnvideoMap_UsageFramebuffer);
     if (err < 0)
         goto fail;
@@ -228,7 +244,14 @@ static int envideo_get_buffer(AVHWFramesContext *ctx, AVFrame *frame) {
     width_aligned  = FFALIGN(ctx->width,  ENVIDEO_WIDTH_ALIGN (bpp));
     height_aligned = FFALIGN(ctx->height, ENVIDEO_HEIGHT_ALIGN(bpp));
 
+    /*
+     * Only the plane offsets (data[i] - data[0]) are used. Without a GPU address
+     * space (tegra-drm, where engines get their addresses when a map is pinned to
+     * a channel), the map has no GPU address: use the CPU one as the base.
+     */
     addr = (uint8_t *)(uintptr_t)envideo_map_get_gpu_addr(f->map);
+    if (!addr)
+        addr = envideo_map_get_cpu_addr(f->map);
     err = av_image_fill_arrays(frame->data, frame->linesize, addr,
                                ctx->sw_format, width_aligned, height_aligned,
                                ENVIDEO_WIDTH_ALIGN(bpp));
@@ -261,6 +284,116 @@ static int envideo_transfer_get_formats(AVHWFramesContext *ctx,
     return 0;
 }
 
+/*
+ * Offset of the 16-byte segment s (0-3) of row r (0-7) inside a GOB: 64x8 bytes,
+ * laid out as two 32-byte halves of 256 bytes each, themselves made of 2-row pairs
+ * of 64 bytes with the two 16-byte columns of a half side by side.
+ */
+static inline unsigned envideo_gob_offset(unsigned s, unsigned r) {
+    return (s >> 1) * 256 + (r >> 1) * 64 + (s & 1) * 32 + (r & 1) * 16;
+}
+
+/*
+ * Copies a plane between a block-linear surface (blocks of gob_height GOBs stacked
+ * vertically, laid out left to right then top to bottom) and a pitch-linear buffer.
+ * width is in bytes. Each GOB is read or written whole, as frames are mapped
+ * write-combined: sequential 512-byte accesses are much faster than scattered ones.
+ */
+static void envideo_copy_plane_tiled(uint8_t *tiled, int tiled_pitch,
+                                     uint8_t *linear, ptrdiff_t linear_pitch,
+                                     int width, int height, int gob_height, bool from)
+{
+    const int block_rows = 8   * gob_height;
+    const int block_size = 512 * gob_height;
+    const int gobs_x     = tiled_pitch / 64;
+    uint8_t gob[512];
+    int x0, y0, r, s, rows, cols, n;
+
+    for (y0 = 0; y0 < height; y0 += 8) {
+        uint8_t *gob_row = tiled + (size_t)(y0 / block_rows) * gobs_x * block_size +
+                           (y0 % block_rows) / 8 * 512;
+        rows = FFMIN(8, height - y0);
+
+        for (x0 = 0; x0 < width; x0 += 64) {
+            uint8_t *t = gob_row + (size_t)(x0 / 64) * block_size;
+            cols = FFMIN(64, width - x0);
+
+            if (from)
+                memcpy(gob, t, sizeof(gob));
+            else if (rows < 8 || cols < 64)
+                memset(gob, 0, sizeof(gob));
+
+            for (r = 0; r < rows; ++r) {
+                uint8_t *l = linear + (y0 + r) * linear_pitch + x0;
+                for (s = 0; s * 16 < cols; ++s) {
+                    n = FFMIN(16, cols - s * 16);
+                    if (from)
+                        memcpy(l + s * 16, gob + envideo_gob_offset(s, r), n);
+                    else
+                        memcpy(gob + envideo_gob_offset(s, r), l + s * 16, n);
+                }
+            }
+
+            if (!from)
+                memcpy(t, gob, sizeof(gob));
+        }
+    }
+}
+
+/* Frame transfers on the CPU, for devices without a copy engine */
+static int envideo_transfer_data_cpu(AVHWFramesContext *ctx, AVFrame *dst, const AVFrame *src) {
+    EnvideoDevicePriv       *priv = ctx->device_ctx->hwctx;
+    AVEnvideoDeviceContext *hwctx = &priv->p;
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(ctx->sw_format);
+
+    bool from = !dst->hw_frames_ctx;
+    const AVFrame *swframe = from ? dst : src, *hwframe = from ? src : dst;
+    AVEnvideoFrame *evframe = (AVEnvideoFrame *)hwframe->buf[0]->data;
+    int width  = FFMIN(dst->width,  src->width);
+    int height = FFMIN(dst->height, src->height);
+    uint8_t *base;
+    int i, w, h, err;
+
+    if (swframe->hw_frames_ctx || swframe->format != ctx->sw_format)
+        return AVERROR(ENOSYS);
+
+    base = envideo_map_get_cpu_addr(evframe->map);
+    if (!base)
+        return AVERROR(ENOSYS);
+
+    /* Wait until the engines are done with the frame */
+    err = envideo_fence_wait(hwctx->device, evframe->fence, UINT64_MAX);
+    if (err) {
+        av_log(ctx, AV_LOG_ERROR, "Failed to wait for the frame (%#x)\n", err);
+        return AVERROR_EXTERNAL;
+    }
+
+    for (i = 0; i < av_pix_fmt_count_planes(ctx->sw_format); ++i) {
+        uint8_t *plane  = base + (hwframe->data[i] - hwframe->data[0]);
+        uint8_t *linear = swframe->data[i];
+        int      pitch  = hwframe->linesize[i];
+
+        w = av_image_get_linesize(ctx->sw_format, width, i);
+        h = (i == 1 || i == 2) ? AV_CEIL_RSHIFT(height, desc->log2_chroma_h) : height;
+        if (w < 0)
+            return w;
+
+        if (evframe->is_pitch) {
+            if (from)
+                av_image_copy_plane(linear, swframe->linesize[i], plane, pitch, w, h);
+            else
+                av_image_copy_plane(plane, pitch, linear, swframe->linesize[i], w, h);
+        } else {
+            if (pitch % 64 || !evframe->gob_height)
+                return AVERROR(EINVAL);
+            envideo_copy_plane_tiled(plane, pitch, linear, swframe->linesize[i],
+                                     w, h, evframe->gob_height, from);
+        }
+    }
+
+    return 0;
+}
+
 static int envideo_transfer_data(AVHWFramesContext *ctx, AVFrame *dst, const AVFrame *src) {
     EnvideoDevicePriv       *priv = ctx->device_ctx->hwctx;
     AVEnvideoDeviceContext *hwctx = &priv->p;
@@ -278,6 +411,9 @@ static int envideo_transfer_data(AVHWFramesContext *ctx, AVFrame *dst, const AVF
     int num_planes = 0, num_maps = 0, i, j, err;
     AVBufferRef *job_ref = NULL;
     AVEnvideoJob *job;
+
+    if (!priv->copy_channel)
+        return envideo_transfer_data_cpu(ctx, dst, src);
 
     from    = !dst->hw_frames_ctx;
     swframe = from ? dst : src, hwframe = from ? src : dst;
