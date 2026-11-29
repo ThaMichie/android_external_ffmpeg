@@ -19,23 +19,51 @@
  */
 
 #include <envideo/envideo.h>
+#include <envideo/classes/nvmisc.h>
+#include <envideo/classes/clb0b6.h>
+#include <envideo/classes/vic_drv.h>
 
+#include "avstring.h"
+#include "dict.h"
 #include "imgutils.h"
 #include "mem.h"
 #include "pixdesc.h"
+#include "thread.h"
 #include "hwcontext.h"
 #include "hwcontext_internal.h"
 
 #include "hwcontext_envideo.h"
 
+/* How frames are transferred to and from system memory */
+enum EnvideoTransfer {
+    ENVIDEO_TRANSFER_AUTO = 0, /* copy engine, else VIC, else CPU */
+    ENVIDEO_TRANSFER_COPY,     /* GPU copy engine (needs nvgpu) */
+    ENVIDEO_TRANSFER_VIC,      /* VIC to a pitch-linear staging buffer, then the CPU */
+    ENVIDEO_TRANSFER_CPU,      /* CPU only, block-linear conversion included */
+};
+
 typedef struct EnvideoDevicePriv {
     /* The public AVEnvideoDeviceContext */
     AVEnvideoDeviceContext p;
 
+    enum EnvideoTransfer transfer;
+
     EnvideoChannel *copy_channel;
 
     AVEnvideoJobPool copy_pool;
+
+    /* VIC transfers (no copy engine): jobs, and a pitch-linear staging buffer */
+    EnvideoChannel *vic_channel;
+    AVEnvideoJobPool vic_pool;
+    AVMutex staging_lock;
+    EnvideoMap *staging;
+    size_t staging_size;
 } EnvideoDevicePriv;
+
+#define VIC_SETUP_OFF  0
+#define VIC_CMDBUF_OFF FFALIGN(sizeof(VicConfigStruct), ENVIDEO_MAP_ALIGN)
+#define VIC_CMDBUF_MAX 0x1000
+#define VIC_MAP_SIZE   FFALIGN(VIC_CMDBUF_OFF + VIC_CMDBUF_MAX, 0x1000)
 
 static const enum AVPixelFormat supported_sw_formats[] = {
     AV_PIX_FMT_GRAY8,
@@ -61,13 +89,25 @@ static void envideo_dev_uninit(AVHWDeviceContext *ctx) {
 
     av_log(ctx, AV_LOG_DEBUG, "Deinitializing envideo device\n");
 
+    /* Safe to call more than once (failed init, then the context being freed) */
     if (priv->copy_channel) {
         av_envideo_job_pool_uninit(&priv->copy_pool);
         envideo_channel_destroy(priv->copy_channel);
         priv->copy_channel = NULL;
     }
 
+    if (priv->vic_channel) {
+        av_envideo_job_pool_uninit(&priv->vic_pool);
+        envideo_map_destroy(priv->staging);
+        envideo_channel_destroy(priv->vic_channel);
+        ff_mutex_destroy(&priv->staging_lock);
+        priv->staging      = NULL;
+        priv->staging_size = 0;
+        priv->vic_channel  = NULL;
+    }
+
     envideo_device_destroy(hwctx->device);
+    hwctx->device = NULL;
 }
 
 static int envideo_dev_init(AVHWDeviceContext *ctx) {
@@ -81,25 +121,62 @@ static int envideo_dev_init(AVHWDeviceContext *ctx) {
     /*
      * Frame transfers use the GPU copy engine when there is one. Without it
      * (e.g. Tegra on mainline Linux, where the multimedia engines are driven
-     * through tegra-drm and the GPU by nouveau), frames are mapped to the CPU
-     * and transfers are done there.
+     * through tegra-drm and the GPU by nouveau), VIC converts frames to or from
+     * a pitch-linear staging buffer that the CPU copies, or the CPU does
+     * everything.
      */
-    err = envideo_channel_create(hwctx->device, &priv->copy_channel, EnvideoEngine_Copy);
-    if (err) {
-        av_log(ctx, AV_LOG_VERBOSE, "No copy engine (%#x), transferring frames on the CPU\n", err);
-        priv->copy_channel = NULL;
+    if (priv->transfer == ENVIDEO_TRANSFER_AUTO || priv->transfer == ENVIDEO_TRANSFER_COPY) {
+        err = envideo_channel_create(hwctx->device, &priv->copy_channel, EnvideoEngine_Copy);
+        if (err) {
+            priv->copy_channel = NULL;
+            if (priv->transfer == ENVIDEO_TRANSFER_COPY) {
+                av_log(ctx, AV_LOG_ERROR, "No copy engine (%#x)\n", err);
+                return AVERROR(ENOSYS);
+            }
+        }
+    }
+
+    if (priv->copy_channel) {
+#define COPY_CMDBUF_SIZE 0x1000
+        err = av_envideo_job_pool_init(&priv->copy_pool, hwctx->device, priv->copy_channel,
+                                       COPY_CMDBUF_SIZE, ENVIDEO_MAP_ALIGN,
+                                       EnvideoMap_CpuWriteCombine | EnvideoMap_GpuUncacheable |
+                                       EnvideoMap_LocationHost    | EnvideoMap_UsageCmdbuf,
+                                       0, COPY_CMDBUF_SIZE);
+        if (err < 0)
+            goto fail;
+
+        av_log(ctx, AV_LOG_VERBOSE, "Transferring frames with the copy engine\n");
         return 0;
     }
 
-#define COPY_CMDBUF_SIZE 0x1000
-    err = av_envideo_job_pool_init(&priv->copy_pool, hwctx->device, priv->copy_channel,
-                                   COPY_CMDBUF_SIZE, ENVIDEO_MAP_ALIGN,
-                                   EnvideoMap_CpuWriteCombine | EnvideoMap_GpuUncacheable |
-                                   EnvideoMap_LocationHost    | EnvideoMap_UsageCmdbuf,
-                                   0, COPY_CMDBUF_SIZE);
-    if (err < 0)
-        goto fail;
+    if (priv->transfer != ENVIDEO_TRANSFER_CPU) {
+        err = envideo_channel_create(hwctx->device, &priv->vic_channel, EnvideoEngine_Vic);
+        if (err) {
+            priv->vic_channel = NULL;
+            if (priv->transfer == ENVIDEO_TRANSFER_VIC) {
+                av_log(ctx, AV_LOG_ERROR, "No VIC (%#x)\n", err);
+                return AVERROR(ENOSYS);
+            }
+        }
+    }
 
+    if (priv->vic_channel) {
+        ff_mutex_init(&priv->staging_lock, NULL);
+
+        err = av_envideo_job_pool_init(&priv->vic_pool, hwctx->device, priv->vic_channel,
+                                       VIC_MAP_SIZE, ENVIDEO_MAP_ALIGN,
+                                       EnvideoMap_CpuWriteCombine | EnvideoMap_GpuUncacheable |
+                                       EnvideoMap_LocationDevice  | EnvideoMap_UsageCmdbuf,
+                                       VIC_CMDBUF_OFF, VIC_CMDBUF_MAX);
+        if (err < 0)
+            goto fail;
+
+        av_log(ctx, AV_LOG_VERBOSE, "Transferring frames with VIC (NV12) and the CPU\n");
+        return 0;
+    }
+
+    av_log(ctx, AV_LOG_VERBOSE, "Transferring frames with the CPU\n");
     return 0;
 
 fail:
@@ -112,8 +189,22 @@ static int envideo_dev_create(AVHWDeviceContext *ctx, const char *device,
 {
     EnvideoDevicePriv       *priv = ctx->hwctx;
     AVEnvideoDeviceContext *hwctx = &priv->p;
+    AVDictionaryEntry *e;
 
     av_log(ctx, AV_LOG_DEBUG, "Creating envideo device\n");
+
+    /* transfer=auto|copy|vic|cpu, e.g. -init_hw_device envideo=ev:,transfer=cpu */
+    e = av_dict_get(opts, "transfer", NULL, 0);
+    if (e) {
+        if      (!av_strcasecmp(e->value, "auto")) priv->transfer = ENVIDEO_TRANSFER_AUTO;
+        else if (!av_strcasecmp(e->value, "copy")) priv->transfer = ENVIDEO_TRANSFER_COPY;
+        else if (!av_strcasecmp(e->value, "vic"))  priv->transfer = ENVIDEO_TRANSFER_VIC;
+        else if (!av_strcasecmp(e->value, "cpu"))  priv->transfer = ENVIDEO_TRANSFER_CPU;
+        else {
+            av_log(ctx, AV_LOG_ERROR, "Unknown transfer method '%s' (auto, copy, vic, cpu)\n", e->value);
+            return AVERROR(EINVAL);
+        }
+    }
 
     return envideo_device_create(&hwctx->device);
 }
@@ -394,6 +485,258 @@ static int envideo_transfer_data_cpu(AVHWFramesContext *ctx, AVFrame *dst, const
     return 0;
 }
 
+/* VIC surface geometry of one side of a transfer */
+typedef struct EnvideoVicSurface {
+    bool tiled;
+    int  pitch;       /* bytes per luma row (NV12: also per chroma row) */
+    int  rows;        /* allocated luma rows */
+} EnvideoVicSurface;
+
+static void envideo_vic_prepare_config(VicConfigStruct *config, int width, int height,
+                                       const EnvideoVicSurface *in, const EnvideoVicSurface *out,
+                                       enum AVChromaLocation chroma_loc)
+{
+    /* NV12 only: 1-byte luma samples, 2-byte chroma pairs */
+    *config = (VicConfigStruct){
+        .pipeConfig = {
+            .DownsampleHoriz            = 1 << 2, /* U9.2 */
+            .DownsampleVert             = 1 << 2, /* U9.2 */
+        },
+        .outputConfig = {
+            .AlphaFillMode              = NVB0B6_DXVAHD_ALPHA_FILL_MODE_OPAQUE,
+            .TargetRectLeft             = 0,
+            .TargetRectRight            = width  - 1,
+            .TargetRectTop              = 0,
+            .TargetRectBottom           = height - 1,
+        },
+        .outputSurfaceConfig = {
+            .OutPixelFormat             = NVB0B6_T_Y8___U8V8_N420,
+            .OutSurfaceWidth            = width  - 1,
+            .OutSurfaceHeight           = height - 1,
+            .OutBlkKind                 = out->tiled ? NVB0B6_BLK_KIND_GENERIC_16Bx2 : NVB0B6_BLK_KIND_PITCH,
+            .OutBlkHeight               = out->tiled ? 1 : 0, /* GOB height 2 */
+            .OutLumaWidth               = out->pitch - 1,
+            .OutLumaHeight              = out->rows - 1,
+            .OutChromaWidth             = out->pitch / 2 - 1,
+            .OutChromaHeight            = out->rows  / 2 - 1,
+        },
+        .slotStruct = {
+            {
+                .slotConfig = {
+                    .SlotEnable         = 1,
+                    .CurrentFieldEnable = 1,
+                    .SoftClampLow       = 0,
+                    .SoftClampHigh      = 1023,
+                    .PlanarAlpha        = 1023,
+                    .ConstantAlpha      = 1,
+                    .SourceRectLeft     = 0,
+                    .SourceRectRight    = (width  - 1) << 16, /* U14.16 */
+                    .SourceRectTop      = 0,
+                    .SourceRectBottom   = (height - 1) << 16,
+                    .DestRectLeft       = 0,
+                    .DestRectRight      = width  - 1,
+                    .DestRectTop        = 0,
+                    .DestRectBottom     = height - 1,
+                },
+                .slotSurfaceConfig = {
+                    .SlotPixelFormat    = NVB0B6_T_Y8___U8V8_N420,
+                    .SlotChromaLocHoriz = (chroma_loc == AVCHROMA_LOC_TOPLEFT ||
+                                           chroma_loc == AVCHROMA_LOC_LEFT    ||
+                                           chroma_loc == AVCHROMA_LOC_BOTTOMLEFT) ? 0 : 1,
+                    .SlotChromaLocVert  = (chroma_loc == AVCHROMA_LOC_TOPLEFT ||
+                                           chroma_loc == AVCHROMA_LOC_TOP) ? 0 :
+                                          (chroma_loc == AVCHROMA_LOC_LEFT    ||
+                                           chroma_loc == AVCHROMA_LOC_CENTER) ? 1 : 2,
+                    .SlotBlkKind        = in->tiled ? NVB0B6_BLK_KIND_GENERIC_16Bx2 : NVB0B6_BLK_KIND_PITCH,
+                    .SlotBlkHeight      = in->tiled ? 1 : 0, /* GOB height 2 */
+                    .SlotCacheWidth     = in->tiled ? 1 : 3, /* 32Bx8 for block, 128Bx2 for pitch */
+                    .SlotSurfaceWidth   = width  - 1,
+                    .SlotSurfaceHeight  = height - 1,
+                    .SlotLumaWidth      = in->pitch - 1,
+                    .SlotLumaHeight     = in->rows  - 1,
+                    .SlotChromaWidth    = in->pitch / 2 - 1,
+                    .SlotChromaHeight   = in->rows  / 2 - 1,
+                },
+            },
+        },
+    };
+}
+
+/* Called with staging_lock held */
+static int envideo_get_staging(AVHWFramesContext *ctx, size_t size) {
+    EnvideoDevicePriv       *priv = ctx->device_ctx->hwctx;
+    AVEnvideoDeviceContext *hwctx = &priv->p;
+    int err;
+
+    if (priv->staging && priv->staging_size >= size)
+        return 0;
+
+    envideo_map_destroy(priv->staging);
+    priv->staging      = NULL;
+    priv->staging_size = 0;
+
+    size = FFALIGN(size, 0x1000);
+    err = envideo_map_create(hwctx->device, &priv->staging, size, ENVIDEO_MAP_ALIGN,
+                             EnvideoMap_CpuWriteCombine | EnvideoMap_GpuUncacheable |
+                             EnvideoMap_LocationHost    | EnvideoMap_UsageFramebuffer);
+    if (err < 0)
+        goto fail;
+
+    err = envideo_map_pin(priv->staging, priv->vic_channel);
+    if (err < 0)
+        goto fail;
+
+    priv->staging_size = size;
+    return 0;
+
+fail:
+    av_log(ctx, AV_LOG_ERROR, "Failed to create the VIC staging buffer (%#x)\n", err);
+    envideo_map_destroy(priv->staging);
+    priv->staging = NULL;
+    return AVERROR(ENOMEM);
+}
+
+/*
+ * NV12 transfers with VIC, for devices without a copy engine: VIC converts between
+ * the frame's block-linear layout and a pitch-linear staging buffer, which the CPU
+ * then copies row by row (tegra-drm can't map user memory to the engines).
+ */
+static int envideo_transfer_data_vic(AVHWFramesContext *ctx, AVFrame *dst, const AVFrame *src) {
+    EnvideoDevicePriv       *priv = ctx->device_ctx->hwctx;
+    AVEnvideoDeviceContext *hwctx = &priv->p;
+
+    bool from = !dst->hw_frames_ctx;
+    const AVFrame *swframe = from ? dst : src, *hwframe = from ? src : dst;
+    AVEnvideoFrame *evframe = (AVEnvideoFrame *)hwframe->buf[0]->data;
+    EnvideoMap *fmap = evframe->map;
+    int width  = FFMIN(dst->width,  src->width);
+    int height = FFALIGN(FFMIN(dst->height, src->height), 2); /* VIC wants even heights */
+    EnvideoVicSurface hw_surf, st_surf;
+    EnvideoCmdbuf *cmdbuf;
+    AVBufferRef *job_ref = NULL;
+    AVEnvideoJob *job;
+    EnvideoFence fence;
+    uint8_t *staging;
+    size_t chroma_off;
+    int i, err;
+
+    if (swframe->hw_frames_ctx || swframe->format != ctx->sw_format)
+        return AVERROR(ENOSYS);
+
+    hw_surf = (EnvideoVicSurface){
+        .tiled = !evframe->is_pitch,
+        .pitch = hwframe->linesize[0],
+        .rows  = (hwframe->data[1] - hwframe->data[0]) / hwframe->linesize[0],
+    };
+    st_surf = (EnvideoVicSurface){
+        .tiled = false,
+        .pitch = FFALIGN(width, 256), /* VIC's pitch alignment */
+        .rows  = height,
+    };
+    chroma_off = (size_t)st_surf.pitch * st_surf.rows;
+
+    ff_mutex_lock(&priv->staging_lock);
+
+    err = envideo_get_staging(ctx, chroma_off + chroma_off / 2);
+    if (err < 0)
+        goto end;
+    staging = envideo_map_get_cpu_addr(priv->staging);
+
+    if (!from) {
+        av_image_copy_plane(staging, st_surf.pitch, src->data[0], src->linesize[0],
+                            width, src->height);
+        av_image_copy_plane(staging + chroma_off, st_surf.pitch, src->data[1], src->linesize[1],
+                            FFALIGN(width, 2), AV_CEIL_RSHIFT(src->height, 1));
+    }
+
+    job_ref = av_envideo_job_pool_get(&priv->vic_pool, NULL);
+    if (!job_ref) {
+        err = AVERROR(ENOMEM);
+        goto end;
+    }
+    job    = (AVEnvideoJob *)job_ref->data;
+    cmdbuf = job->cmdbuf;
+
+    err = envideo_map_pin(fmap, priv->vic_channel);
+    if (err < 0)
+        goto fail;
+
+    envideo_vic_prepare_config((VicConfigStruct *)((uint8_t *)envideo_map_get_cpu_addr(job->input_map) + VIC_SETUP_OFF),
+                               width, height, from ? &hw_surf : &st_surf, from ? &st_surf : &hw_surf,
+                               src->chroma_location);
+
+    err = envideo_cmdbuf_clear(cmdbuf);
+    if (err < 0)
+        goto fail;
+
+    /* Wait until former operations on the frame have completed */
+    err = envideo_cmdbuf_begin(cmdbuf, EnvideoEngine_Host);
+    if (err >= 0)
+        err = envideo_cmdbuf_wait_fence(cmdbuf, evframe->fence);
+    if (err >= 0)
+        err = envideo_cmdbuf_end(cmdbuf);
+    if (err < 0)
+        goto fail;
+
+    err = envideo_cmdbuf_begin(cmdbuf, EnvideoEngine_Vic);
+    if (err < 0)
+        goto fail;
+
+#define VIC_PUSH(e) do { err = (e); if (err < 0) goto fail; } while (0)
+    VIC_PUSH(envideo_cmdbuf_push_value(cmdbuf, NVB0B6_VIDEO_COMPOSITOR_SET_CONTROL_PARAMS,
+             DRF_NUM(B0B6_VIDEO_COMPOSITOR, _SET_CONTROL_PARAMS, _CONFIG_STRUCT_SIZE, sizeof(VicConfigStruct) >> 4) |
+             DRF_NUM(B0B6_VIDEO_COMPOSITOR, _SET_CONTROL_PARAMS, _GPTIMER_ON,     1)                                |
+             DRF_NUM(B0B6_VIDEO_COMPOSITOR, _SET_CONTROL_PARAMS, _FALCON_CONTROL, 1)));
+    VIC_PUSH(envideo_cmdbuf_push_reloc(cmdbuf, NVB0B6_VIDEO_COMPOSITOR_SET_CONFIG_STRUCT_OFFSET,
+                                       job->input_map, VIC_SETUP_OFF, EnvideoRelocType_Default, 8));
+    for (i = 0; i < 2; ++i) {
+        uint32_t hw_off = hwframe->data[i] - hwframe->data[0], st_off = i ? chroma_off : 0;
+        VIC_PUSH(envideo_cmdbuf_push_reloc(cmdbuf, NVB0B6_VIDEO_COMPOSITOR_SET_SURFACE0_LUMA_OFFSET(0) + i * sizeof(uint32_t),
+                                           from ? fmap : priv->staging, from ? hw_off : st_off,
+                                           from ? (hw_surf.tiled ? EnvideoRelocType_Tiled : EnvideoRelocType_Pitch) :
+                                                  EnvideoRelocType_Pitch, 8));
+        VIC_PUSH(envideo_cmdbuf_push_reloc(cmdbuf, NVB0B6_VIDEO_COMPOSITOR_SET_OUTPUT_SURFACE_LUMA_OFFSET + i * sizeof(uint32_t),
+                                           from ? priv->staging : fmap, from ? st_off : hw_off,
+                                           !from ? (hw_surf.tiled ? EnvideoRelocType_Tiled : EnvideoRelocType_Pitch) :
+                                                   EnvideoRelocType_Pitch, 8));
+    }
+    VIC_PUSH(envideo_cmdbuf_push_value(cmdbuf, NVB0B6_VIDEO_COMPOSITOR_EXECUTE,
+             DRF_DEF(B0B6_VIDEO_COMPOSITOR, _EXECUTE, _AWAKEN, _ENABLE)));
+#undef VIC_PUSH
+
+    err = envideo_cmdbuf_end(cmdbuf);
+    if (err < 0)
+        goto fail;
+
+    err = envideo_channel_submit(priv->vic_channel, cmdbuf, &fence);
+    if (err)
+        goto fail;
+
+    err = envideo_fence_wait(hwctx->device, fence, UINT64_MAX);
+    if (err)
+        goto fail;
+
+    if (from) {
+        av_image_copy_plane(dst->data[0], dst->linesize[0], staging, st_surf.pitch,
+                            width, dst->height);
+        av_image_copy_plane(dst->data[1], dst->linesize[1], staging + chroma_off, st_surf.pitch,
+                            FFALIGN(width, 2), AV_CEIL_RSHIFT(dst->height, 1));
+    } else {
+        evframe->fence = fence;
+    }
+
+    err = 0;
+    goto end;
+
+fail:
+    av_log(ctx, AV_LOG_ERROR, "VIC transfer failed (%#x)\n", err);
+    err = AVERROR_EXTERNAL;
+end:
+    ff_mutex_unlock(&priv->staging_lock);
+    av_buffer_unref(&job_ref);
+    return err;
+}
+
 static int envideo_transfer_data(AVHWFramesContext *ctx, AVFrame *dst, const AVFrame *src) {
     EnvideoDevicePriv       *priv = ctx->device_ctx->hwctx;
     AVEnvideoDeviceContext *hwctx = &priv->p;
@@ -412,8 +755,11 @@ static int envideo_transfer_data(AVHWFramesContext *ctx, AVFrame *dst, const AVF
     AVBufferRef *job_ref = NULL;
     AVEnvideoJob *job;
 
-    if (!priv->copy_channel)
+    if (!priv->copy_channel) {
+        if (priv->vic_channel && ctx->sw_format == AV_PIX_FMT_NV12)
+            return envideo_transfer_data_vic(ctx, dst, src);
         return envideo_transfer_data_cpu(ctx, dst, src);
+    }
 
     from    = !dst->hw_frames_ctx;
     swframe = from ? dst : src, hwframe = from ? src : dst;
