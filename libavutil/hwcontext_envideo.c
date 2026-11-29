@@ -30,9 +30,22 @@
 #include "pixdesc.h"
 #include "thread.h"
 #include "hwcontext.h"
+#include "hwcontext_drm.h"
 #include "hwcontext_internal.h"
 
 #include "hwcontext_envideo.h"
+
+#include "intmath.h"
+
+#include <errno.h>
+#include <unistd.h>
+
+/* From drm_fourcc.h, so that mapping to DRM PRIME needs no libdrm */
+#define ENVIDEO_FOURCC(a, b, c, d) ((uint32_t)(a) | ((uint32_t)(b) << 8) | \
+                                    ((uint32_t)(c) << 16) | ((uint32_t)(d) << 24))
+#define ENVIDEO_DRM_MOD_LINEAR 0ULL
+/* DRM_FORMAT_MOD_NVIDIA_16BX2_BLOCK(v): blocks of 2^v GOBs, Tegra sector layout */
+#define ENVIDEO_DRM_MOD_NVIDIA_16BX2_BLOCK(v) ((0x03ULL << 56) | 0x10 | ((v) & 0xf))
 
 /* How frames are transferred to and from system memory */
 enum EnvideoTransfer {
@@ -879,6 +892,108 @@ fail:
     return err;
 }
 
+static uint32_t envideo_drm_format(enum AVPixelFormat fmt) {
+    switch (fmt) {
+        case AV_PIX_FMT_GRAY8:   return ENVIDEO_FOURCC('R', '8', ' ', ' ');
+        case AV_PIX_FMT_NV12:    return ENVIDEO_FOURCC('N', 'V', '1', '2');
+        case AV_PIX_FMT_NV16:    return ENVIDEO_FOURCC('N', 'V', '1', '6');
+        case AV_PIX_FMT_P010:    return ENVIDEO_FOURCC('P', '0', '1', '0');
+        case AV_PIX_FMT_P012:    return ENVIDEO_FOURCC('P', '0', '1', '2');
+        case AV_PIX_FMT_P210LE:  return ENVIDEO_FOURCC('P', '2', '1', '0');
+        case AV_PIX_FMT_YUV420P: return ENVIDEO_FOURCC('Y', 'U', '1', '2');
+        case AV_PIX_FMT_YUV422P: return ENVIDEO_FOURCC('Y', 'U', '1', '6');
+        case AV_PIX_FMT_YUV444P: return ENVIDEO_FOURCC('Y', 'U', '2', '4');
+        default:                 return 0;
+    }
+}
+
+static void envideo_unmap_from_drm(AVHWFramesContext *ctx, HWMapDescriptor *hwmap) {
+    AVDRMFrameDescriptor *desc = hwmap->priv;
+    int i;
+
+    for (i = 0; i < desc->nb_objects; ++i)
+        close(desc->objects[i].fd);
+
+    av_free(desc);
+}
+
+/*
+ * Maps a frame to DRM PRIME: one object (the frame's dma-buf) and one layer with all
+ * planes, block-linear frames carrying DRM_FORMAT_MOD_NVIDIA_16BX2_BLOCK. Consumers
+ * such as display planes can't wait on the engines' syncpoints, so the frame is complete
+ * when the mapping returns.
+ */
+static int envideo_map_to_drm(AVHWFramesContext *ctx, AVFrame *dst, const AVFrame *src, int flags) {
+    EnvideoDevicePriv       *priv = ctx->device_ctx->hwctx;
+    AVEnvideoDeviceContext *hwctx = &priv->p;
+    AVEnvideoFrame *evframe = (AVEnvideoFrame *)src->buf[0]->data;
+
+    AVDRMFrameDescriptor *desc;
+    uint32_t drm_format;
+    int fd, i, err;
+
+    drm_format = envideo_drm_format(ctx->sw_format);
+    if (!drm_format) {
+        av_log(ctx, AV_LOG_ERROR, "No DRM format for %s\n", av_get_pix_fmt_name(ctx->sw_format));
+        return AVERROR(ENOSYS);
+    }
+
+    fd = envideo_map_get_fd(evframe->map);
+    if (fd < 0) {
+        av_log(ctx, AV_LOG_ERROR, "Frame has no dma-buf\n");
+        return AVERROR(ENOSYS);
+    }
+
+    err = envideo_fence_wait(hwctx->device, evframe->fence, UINT64_MAX);
+    if (err) {
+        av_log(ctx, AV_LOG_ERROR, "Failed to wait for the frame (%#x)\n", err);
+        return AVERROR_EXTERNAL;
+    }
+
+    desc = av_mallocz(sizeof(*desc));
+    if (!desc)
+        return AVERROR(ENOMEM);
+
+    desc->nb_objects = 1;
+    desc->objects[0].fd = dup(fd);
+    desc->objects[0].size = envideo_map_get_size(evframe->map);
+    desc->objects[0].format_modifier = evframe->is_pitch ? ENVIDEO_DRM_MOD_LINEAR :
+        ENVIDEO_DRM_MOD_NVIDIA_16BX2_BLOCK(ff_ctz(evframe->gob_height));
+    if (desc->objects[0].fd < 0) {
+        err = AVERROR(errno);
+        av_free(desc);
+        return err;
+    }
+
+    desc->nb_layers = 1;
+    desc->layers[0].format = drm_format;
+    desc->layers[0].nb_planes = av_pix_fmt_count_planes(ctx->sw_format);
+    for (i = 0; i < desc->layers[0].nb_planes; ++i) {
+        desc->layers[0].planes[i].object_index = 0;
+        desc->layers[0].planes[i].offset = src->data[i] - src->data[0];
+        desc->layers[0].planes[i].pitch  = src->linesize[i];
+    }
+
+    err = ff_hwframe_map_create(src->hw_frames_ctx, dst, src, &envideo_unmap_from_drm, desc);
+    if (err < 0) {
+        close(desc->objects[0].fd);
+        av_free(desc);
+        return err;
+    }
+
+    dst->data[0] = (uint8_t *)desc;
+    dst->width   = src->width;
+    dst->height  = src->height;
+
+    return 0;
+}
+
+static int envideo_map_from(AVHWFramesContext *ctx, AVFrame *dst, const AVFrame *src, int flags) {
+    if (dst->format == AV_PIX_FMT_DRM_PRIME)
+        return envideo_map_to_drm(ctx, dst, src, flags);
+    return AVERROR(ENOSYS);
+}
+
 const HWContextType ff_hwcontext_type_envideo = {
     .type                   = AV_HWDEVICE_TYPE_ENVIDEO,
     .name                   = "envideo",
@@ -899,6 +1014,8 @@ const HWContextType ff_hwcontext_type_envideo = {
     .transfer_get_formats   = &envideo_transfer_get_formats,
     .transfer_data_to       = &envideo_transfer_data,
     .transfer_data_from     = &envideo_transfer_data,
+
+    .map_from               = &envideo_map_from,
 
     .pix_fmts = (const enum AVPixelFormat[]) {
         AV_PIX_FMT_ENVIDEO,
