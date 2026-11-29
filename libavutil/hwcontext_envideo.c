@@ -44,8 +44,14 @@
 #define ENVIDEO_FOURCC(a, b, c, d) ((uint32_t)(a) | ((uint32_t)(b) << 8) | \
                                     ((uint32_t)(c) << 16) | ((uint32_t)(d) << 24))
 #define ENVIDEO_DRM_MOD_LINEAR 0ULL
-/* DRM_FORMAT_MOD_NVIDIA_16BX2_BLOCK(v): blocks of 2^v GOBs, Tegra sector layout */
-#define ENVIDEO_DRM_MOD_NVIDIA_16BX2_BLOCK(v) ((0x03ULL << 56) | 0x10 | ((v) & 0xf))
+/*
+ * DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(0, 0, 0, 0xfe, v): blocks of 2^v GOBs, Tegra
+ * sector layout, generic 16Bx2 page kind (0xfe), no compression. The same layout as the
+ * legacy DRM_FORMAT_MOD_NVIDIA_16BX2_BLOCK(v), but spelled the way GPU drivers (Mesa's
+ * nouveau) import dma-bufs. Tegra's display driver needs to accept this spelling as an
+ * alias of the legacy one (tegra_fb_get_tiling(); a kernel patch where it doesn't yet).
+ */
+#define ENVIDEO_DRM_MOD_NVIDIA_16BX2_BLOCK(v) ((0x03ULL << 56) | 0x10 | ((v) & 0xf) | (0xfeULL << 12))
 
 /* How frames are transferred to and from system memory */
 enum EnvideoTransfer {
