@@ -92,10 +92,10 @@ static int envideo_deinterlace_prepare_cmdbuf(EnvideoDeinterlaceContext *ctx, AV
     if (err < 0)
         return err;
 
+    /* the job the mainline VIC firmware expects, as in hwcontext_envideo.c */
+    FF_ENVIDEO_PUSH_VALUE(cmdbuf, NVB0B6_VIDEO_COMPOSITOR_SET_APPLICATION_ID, 1);
     FF_ENVIDEO_PUSH_VALUE(cmdbuf, NVB0B6_VIDEO_COMPOSITOR_SET_CONTROL_PARAMS,
-                          DRF_NUM(B0B6_VIDEO_COMPOSITOR, _SET_CONTROL_PARAMS, _CONFIG_STRUCT_SIZE, sizeof(VicConfigStruct) >> 4) |
-                          DRF_NUM(B0B6_VIDEO_COMPOSITOR, _SET_CONTROL_PARAMS, _GPTIMER_ON,     1)                                |
-                          DRF_NUM(B0B6_VIDEO_COMPOSITOR, _SET_CONTROL_PARAMS, _FALCON_CONTROL, 1));
+                          DRF_NUM(B0B6_VIDEO_COMPOSITOR, _SET_CONTROL_PARAMS, _CONFIG_STRUCT_SIZE, sizeof(VicConfigStruct) >> 4));
     FF_ENVIDEO_PUSH_RELOC(cmdbuf, NVB0B6_VIDEO_COMPOSITOR_SET_CONFIG_STRUCT_OFFSET, job->input_map, ctx->core.vic_setup_off);
 
     reloc_type = !input_frame->is_pitch  ? EnvideoRelocType_Tiled : EnvideoRelocType_Pitch;
