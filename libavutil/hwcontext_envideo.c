@@ -702,10 +702,15 @@ static int envideo_transfer_data_vic(AVHWFramesContext *ctx, AVFrame *dst, const
         goto fail;
 
 #define VIC_PUSH(e) do { err = (e); if (err < 0) goto fail; } while (0)
+    /*
+     * As the mainline VIC firmware (linux-firmware nvidia/tegra210/vic04_ucode.bin)
+     * expects it, and as libdrm's VIC 4.0 test sends it: the application ID first and
+     * only the config size in the control parameters. The L4T-style job (no application
+     * ID, GPTIMER_ON and FALCON_CONTROL set) ran the first copy and hung on the second.
+     */
+    VIC_PUSH(envideo_cmdbuf_push_value(cmdbuf, NVB0B6_VIDEO_COMPOSITOR_SET_APPLICATION_ID, 1));
     VIC_PUSH(envideo_cmdbuf_push_value(cmdbuf, NVB0B6_VIDEO_COMPOSITOR_SET_CONTROL_PARAMS,
-             DRF_NUM(B0B6_VIDEO_COMPOSITOR, _SET_CONTROL_PARAMS, _CONFIG_STRUCT_SIZE, sizeof(VicConfigStruct) >> 4) |
-             DRF_NUM(B0B6_VIDEO_COMPOSITOR, _SET_CONTROL_PARAMS, _GPTIMER_ON,     1)                                |
-             DRF_NUM(B0B6_VIDEO_COMPOSITOR, _SET_CONTROL_PARAMS, _FALCON_CONTROL, 1)));
+             DRF_NUM(B0B6_VIDEO_COMPOSITOR, _SET_CONTROL_PARAMS, _CONFIG_STRUCT_SIZE, sizeof(VicConfigStruct) >> 4)));
     VIC_PUSH(envideo_cmdbuf_push_reloc(cmdbuf, NVB0B6_VIDEO_COMPOSITOR_SET_CONFIG_STRUCT_OFFSET,
                                        job->input_map, VIC_SETUP_OFF, EnvideoRelocType_Default, 8));
     for (i = 0; i < 2; ++i) {
