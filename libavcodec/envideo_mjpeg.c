@@ -56,7 +56,7 @@ static int envideo_mjpeg_decode_init(AVCodecContext *avctx) {
     EnvideoMJPEGDecodeContext *ctx = avctx->internal->hwaccel_priv_data;
 
     FFEnvideoDecodeContextShared *sc;
-    int err;
+    int i, err;
 
     av_log(avctx, AV_LOG_DEBUG, "Initializing mjpeg-envideo decoder\n");
 
@@ -66,7 +66,15 @@ static int envideo_mjpeg_decode_init(AVCodecContext *avctx) {
         return AVERROR(EINVAL);
     }
 
-    if (s->h_count[s->comp_index[0]] * s->v_count[s->comp_index[0]] != 1) {
+    /*
+     * Only reject what the message says: every component subsampled. Checking the first
+     * component alone rejected ordinary 4:2:0 JPEGs (Y 2x2, Cb and Cr 1x1), the most
+     * common layout there is.
+     */
+    for (i = 0; i < s->nb_components; i++)
+        if (s->h_count[i] * s->v_count[i] == 1)
+            break;
+    if (i == s->nb_components) {
         av_log(avctx, AV_LOG_ERROR, "Subsampling on all components is not supported by NVJPG\n");
         return AVERROR(EINVAL);
     }
