@@ -629,7 +629,11 @@ static int envideo_transfer_data_vic(AVHWFramesContext *ctx, AVFrame *dst, const
     AVEnvideoFrame *evframe = (AVEnvideoFrame *)hwframe->buf[0]->data;
     EnvideoMap *fmap = evframe->map;
     int width  = FFMIN(dst->width,  src->width);
-    int height = FFALIGN(FFMIN(dst->height, src->height), 2); /* VIC wants even heights */
+    /* Rows both frames have: during av_hwframe_transfer_data() the software frame
+     * has the frames context size (coded, e.g. 1088), the hardware frame the
+     * cropped one (e.g. 1080); the staging buffer holds only these rows. */
+    int rows   = FFMIN(dst->height, src->height);
+    int height = FFALIGN(rows, 2); /* VIC wants even heights */
     EnvideoVicSurface hw_surf, st_surf;
     EnvideoCmdbuf *cmdbuf;
     AVBufferRef *job_ref = NULL;
@@ -663,9 +667,9 @@ static int envideo_transfer_data_vic(AVHWFramesContext *ctx, AVFrame *dst, const
 
     if (!from) {
         av_image_copy_plane(staging, st_surf.pitch, src->data[0], src->linesize[0],
-                            width, src->height);
+                            width, rows);
         av_image_copy_plane(staging + chroma_off, st_surf.pitch, src->data[1], src->linesize[1],
-                            FFALIGN(width, 2), AV_CEIL_RSHIFT(src->height, 1));
+                            FFALIGN(width, 2), AV_CEIL_RSHIFT(rows, 1));
     }
 
     job_ref = av_envideo_job_pool_get(&priv->vic_pool, NULL);
@@ -742,9 +746,9 @@ static int envideo_transfer_data_vic(AVHWFramesContext *ctx, AVFrame *dst, const
 
     if (from) {
         av_image_copy_plane(dst->data[0], dst->linesize[0], staging, st_surf.pitch,
-                            width, dst->height);
+                            width, rows);
         av_image_copy_plane(dst->data[1], dst->linesize[1], staging + chroma_off, st_surf.pitch,
-                            FFALIGN(width, 2), AV_CEIL_RSHIFT(dst->height, 1));
+                            FFALIGN(width, 2), AV_CEIL_RSHIFT(rows, 1));
     } else {
         evframe->fence = fence;
     }
