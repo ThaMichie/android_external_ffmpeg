@@ -39,11 +39,15 @@
 
 #include <errno.h>
 #include <unistd.h>
+#include <sys/stat.h>
+
+#define ENVIDEO_MAX_IMPORTS 32
 
 /* From drm_fourcc.h, so that mapping to DRM PRIME needs no libdrm */
 #define ENVIDEO_FOURCC(a, b, c, d) ((uint32_t)(a) | ((uint32_t)(b) << 8) | \
                                     ((uint32_t)(c) << 16) | ((uint32_t)(d) << 24))
 #define ENVIDEO_DRM_MOD_LINEAR 0ULL
+#define ENVIDEO_DRM_MOD_INVALID 0x00ffffffffffffffULL
 /*
  * DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(0, 0, 0, 0xfe, v): blocks of 2^v GOBs, Tegra
  * sector layout, generic 16Bx2 page kind (0xfe), no compression. The same layout as the
@@ -77,6 +81,18 @@ typedef struct EnvideoDevicePriv {
     AVMutex staging_lock;
     EnvideoMap *staging;
     size_t staging_size;
+
+    /*
+     * dma-bufs imported as VIC output surfaces (transfers to DRM PRIME frames), by the
+     * dma-buf's inode: callers such as Codec2 cycle through a small set of buffers.
+     * Guarded by staging_lock; the oldest entry goes when the cache is full.
+     */
+    struct {
+        dev_t dev;
+        ino_t ino;
+        EnvideoMap *map;
+    } imports[ENVIDEO_MAX_IMPORTS];
+    int next_import;
 } EnvideoDevicePriv;
 
 #define VIC_SETUP_OFF  0
@@ -116,7 +132,12 @@ static void envideo_dev_uninit(AVHWDeviceContext *ctx) {
     }
 
     if (priv->vic_channel) {
+        int i;
         av_envideo_job_pool_uninit(&priv->vic_pool);
+        for (i = 0; i < ENVIDEO_MAX_IMPORTS; ++i) {
+            envideo_map_destroy(priv->imports[i].map);
+            priv->imports[i].map = NULL;
+        }
         envideo_map_destroy(priv->staging);
         envideo_channel_destroy(priv->vic_channel);
         ff_mutex_destroy(&priv->staging_lock);
@@ -616,6 +637,98 @@ fail:
 }
 
 /*
+ * One NV12 VIC job: converts the input surface (luma at in_off[0], chroma at in_off[1]
+ * of in_map) into the output surface, after the frame's former operations (wait_fence),
+ * and waits for it. Both maps must be pinned to the VIC channel. Called with
+ * staging_lock held (it serialises the VIC jobs). Used by the DRM PRIME downloads; the
+ * staging transfers keep their own copy of the job until this path has been tested.
+ */
+static int envideo_vic_run(AVHWFramesContext *ctx, int width, int height,
+                           enum AVChromaLocation chroma_loc, EnvideoFence wait_fence,
+                           EnvideoMap *in_map, const uint32_t in_off[2],
+                           const EnvideoVicSurface *in_surf,
+                           EnvideoMap *out_map, const uint32_t out_off[2],
+                           const EnvideoVicSurface *out_surf, EnvideoFence *fence)
+{
+    EnvideoDevicePriv       *priv = ctx->device_ctx->hwctx;
+    AVEnvideoDeviceContext *hwctx = &priv->p;
+    AVBufferRef *job_ref;
+    AVEnvideoJob *job;
+    EnvideoCmdbuf *cmdbuf;
+    int i, err;
+
+    job_ref = av_envideo_job_pool_get(&priv->vic_pool, NULL);
+    if (!job_ref)
+        return AVERROR(ENOMEM);
+    job    = (AVEnvideoJob *)job_ref->data;
+    cmdbuf = job->cmdbuf;
+
+    envideo_vic_prepare_config((VicConfigStruct *)((uint8_t *)envideo_map_get_cpu_addr(job->input_map) + VIC_SETUP_OFF),
+                               width, height, in_surf, out_surf, chroma_loc);
+
+    err = envideo_cmdbuf_clear(cmdbuf);
+    if (err < 0)
+        goto fail;
+
+    /* Wait until former operations on the frame have completed */
+    err = envideo_cmdbuf_begin(cmdbuf, EnvideoEngine_Host);
+    if (err >= 0)
+        err = envideo_cmdbuf_wait_fence(cmdbuf, wait_fence);
+    if (err >= 0)
+        err = envideo_cmdbuf_end(cmdbuf);
+    if (err < 0)
+        goto fail;
+
+    err = envideo_cmdbuf_begin(cmdbuf, EnvideoEngine_Vic);
+    if (err < 0)
+        goto fail;
+
+#define VIC_PUSH(e) do { err = (e); if (err < 0) goto fail; } while (0)
+    /*
+     * As the mainline VIC firmware (linux-firmware nvidia/tegra210/vic04_ucode.bin)
+     * expects it, and as libdrm's VIC 4.0 test sends it: the application ID first and
+     * only the config size in the control parameters. The L4T-style job (no application
+     * ID, GPTIMER_ON and FALCON_CONTROL set) ran the first copy and hung on the second.
+     */
+    VIC_PUSH(envideo_cmdbuf_push_value(cmdbuf, NVB0B6_VIDEO_COMPOSITOR_SET_APPLICATION_ID, 1));
+    VIC_PUSH(envideo_cmdbuf_push_value(cmdbuf, NVB0B6_VIDEO_COMPOSITOR_SET_CONTROL_PARAMS,
+             DRF_NUM(B0B6_VIDEO_COMPOSITOR, _SET_CONTROL_PARAMS, _CONFIG_STRUCT_SIZE, sizeof(VicConfigStruct) >> 4)));
+    VIC_PUSH(envideo_cmdbuf_push_reloc(cmdbuf, NVB0B6_VIDEO_COMPOSITOR_SET_CONFIG_STRUCT_OFFSET,
+                                       job->input_map, VIC_SETUP_OFF, EnvideoRelocType_Default, 8));
+    for (i = 0; i < 2; ++i) {
+        VIC_PUSH(envideo_cmdbuf_push_reloc(cmdbuf, NVB0B6_VIDEO_COMPOSITOR_SET_SURFACE0_LUMA_OFFSET(0) + i * sizeof(uint32_t),
+                                           in_map, in_off[i],
+                                           in_surf->tiled ? EnvideoRelocType_Tiled : EnvideoRelocType_Pitch, 8));
+        VIC_PUSH(envideo_cmdbuf_push_reloc(cmdbuf, NVB0B6_VIDEO_COMPOSITOR_SET_OUTPUT_SURFACE_LUMA_OFFSET + i * sizeof(uint32_t),
+                                           out_map, out_off[i],
+                                           out_surf->tiled ? EnvideoRelocType_Tiled : EnvideoRelocType_Pitch, 8));
+    }
+    VIC_PUSH(envideo_cmdbuf_push_value(cmdbuf, NVB0B6_VIDEO_COMPOSITOR_EXECUTE,
+             DRF_DEF(B0B6_VIDEO_COMPOSITOR, _EXECUTE, _AWAKEN, _ENABLE)));
+#undef VIC_PUSH
+
+    err = envideo_cmdbuf_end(cmdbuf);
+    if (err < 0)
+        goto fail;
+
+    err = envideo_channel_submit(priv->vic_channel, cmdbuf, fence);
+    if (err)
+        goto fail;
+
+    err = envideo_fence_wait(hwctx->device, *fence, UINT64_MAX);
+    if (err)
+        goto fail;
+
+    av_buffer_unref(&job_ref);
+    return 0;
+
+fail:
+    av_log(ctx, AV_LOG_ERROR, "VIC transfer failed (%#x)\n", err);
+    av_buffer_unref(&job_ref);
+    return AVERROR_EXTERNAL;
+}
+
+/*
  * NV12 transfers with VIC, for devices without a copy engine: VIC converts between
  * the frame's block-linear layout and a pitch-linear staging buffer, which the CPU
  * then copies row by row (tegra-drm can't map user memory to the engines).
@@ -765,6 +878,125 @@ end:
     return err;
 }
 
+/* Called with staging_lock held: the dma-buf as a VIC-pinned map, imported once */
+static EnvideoMap *envideo_get_import(AVHWFramesContext *ctx, int fd) {
+    EnvideoDevicePriv       *priv = ctx->device_ctx->hwctx;
+    AVEnvideoDeviceContext *hwctx = &priv->p;
+    EnvideoMap *map = NULL;
+    struct stat st;
+    int i, err;
+
+    if (fstat(fd, &st) < 0)
+        return NULL;
+
+    for (i = 0; i < ENVIDEO_MAX_IMPORTS; ++i) {
+        if (priv->imports[i].map && priv->imports[i].dev == st.st_dev &&
+            priv->imports[i].ino == st.st_ino)
+            return priv->imports[i].map;
+    }
+
+    err = envideo_map_from_fd(hwctx->device, &map, fd, 0,
+                              EnvideoMap_CpuUnmapped | EnvideoMap_GpuUncacheable |
+                              EnvideoMap_LocationHost | EnvideoMap_UsageFramebuffer);
+    if (err < 0) {
+        av_log(ctx, AV_LOG_VERBOSE, "Can't import the dma-buf (%#x)\n", err);
+        return NULL;
+    }
+
+    err = envideo_map_pin(map, priv->vic_channel);
+    if (err < 0) {
+        av_log(ctx, AV_LOG_ERROR, "Failed to pin the dma-buf to VIC (%#x)\n", err);
+        envideo_map_destroy(map);
+        return NULL;
+    }
+
+    i = priv->next_import;
+    priv->next_import = (i + 1) % ENVIDEO_MAX_IMPORTS;
+    envideo_map_destroy(priv->imports[i].map);
+    priv->imports[i].dev = st.st_dev;
+    priv->imports[i].ino = st.st_ino;
+    priv->imports[i].map = map;
+    return map;
+}
+
+/*
+ * Download into a DRM PRIME frame without a copy: VIC writes the frame straight into
+ * the destination dma-buf (e.g. a gralloc buffer of a Codec2 output block). The
+ * destination must be one pitch-linear NV12 layer in one object, its pitch and plane
+ * offsets aligned for VIC (256 bytes); otherwise ENOSYS, and the caller copies through
+ * system memory as before. The frame is complete when this returns.
+ */
+static int envideo_transfer_to_drm(AVHWFramesContext *ctx, AVFrame *dst, const AVFrame *src) {
+    EnvideoDevicePriv *priv = ctx->device_ctx->hwctx;
+    const AVDRMFrameDescriptor *desc = (const AVDRMFrameDescriptor *)dst->data[0];
+    const AVDRMLayerDescriptor *layer;
+    AVEnvideoFrame *evframe = (AVEnvideoFrame *)src->buf[0]->data;
+    int width  = FFMIN(dst->width,  src->width);
+    int height = FFALIGN(FFMIN(dst->height, src->height), 2);
+    EnvideoVicSurface hw_surf, out_surf;
+    uint32_t hw_off[2], out_off[2];
+    EnvideoMap *out_map;
+    EnvideoFence fence;
+    ptrdiff_t pitch;
+    int err;
+
+    if (!priv->vic_channel || ctx->sw_format != AV_PIX_FMT_NV12 || !desc ||
+        desc->nb_objects != 1 || desc->nb_layers != 1)
+        return AVERROR(ENOSYS);
+
+    layer = &desc->layers[0];
+    pitch = layer->planes[0].pitch;
+    if (layer->format != ENVIDEO_FOURCC('N', 'V', '1', '2') || layer->nb_planes != 2 ||
+        (desc->objects[0].format_modifier != ENVIDEO_DRM_MOD_LINEAR &&
+         desc->objects[0].format_modifier != ENVIDEO_DRM_MOD_INVALID) ||
+        layer->planes[1].pitch != pitch || pitch <= 0 || pitch % 256 ||
+        layer->planes[0].offset % 256 || layer->planes[1].offset % 256 ||
+        layer->planes[1].offset <= layer->planes[0].offset)
+        return AVERROR(ENOSYS);
+
+    hw_surf = (EnvideoVicSurface){
+        .tiled = !evframe->is_pitch,
+        .pitch = src->linesize[0],
+        .rows  = (src->data[1] - src->data[0]) / src->linesize[0],
+    };
+    out_surf = (EnvideoVicSurface){
+        .tiled = false,
+        .pitch = pitch,
+        .rows  = (layer->planes[1].offset - layer->planes[0].offset) / pitch,
+    };
+    /* The destination must hold the (even) rows VIC writes, luma and chroma */
+    if (out_surf.rows < height || pitch < width ||
+        layer->planes[1].offset + (size_t)pitch * (height / 2) > desc->objects[0].size)
+        return AVERROR(ENOSYS);
+
+    hw_off[0]  = 0;
+    hw_off[1]  = src->data[1] - src->data[0];
+    out_off[0] = layer->planes[0].offset;
+    out_off[1] = layer->planes[1].offset;
+
+    ff_mutex_lock(&priv->staging_lock);
+
+    out_map = envideo_get_import(ctx, desc->objects[0].fd);
+    if (!out_map) {
+        err = AVERROR(ENOSYS);
+        goto end;
+    }
+
+    err = envideo_map_pin(evframe->map, priv->vic_channel);
+    if (err < 0) {
+        av_log(ctx, AV_LOG_ERROR, "Failed to pin the frame to VIC (%#x)\n", err);
+        err = AVERROR_EXTERNAL;
+        goto end;
+    }
+
+    err = envideo_vic_run(ctx, width, height, src->chroma_location, evframe->fence,
+                          evframe->map, hw_off, &hw_surf, out_map, out_off, &out_surf, &fence);
+
+end:
+    ff_mutex_unlock(&priv->staging_lock);
+    return err;
+}
+
 static int envideo_transfer_data(AVHWFramesContext *ctx, AVFrame *dst, const AVFrame *src) {
     EnvideoDevicePriv       *priv = ctx->device_ctx->hwctx;
     AVEnvideoDeviceContext *hwctx = &priv->p;
@@ -782,6 +1014,9 @@ static int envideo_transfer_data(AVHWFramesContext *ctx, AVFrame *dst, const AVF
     int num_planes = 0, num_maps = 0, i, j, err;
     AVBufferRef *job_ref = NULL;
     AVEnvideoJob *job;
+
+    if (!dst->hw_frames_ctx && dst->format == AV_PIX_FMT_DRM_PRIME)
+        return envideo_transfer_to_drm(ctx, dst, src);
 
     if (!priv->copy_channel) {
         if (priv->vic_channel && ctx->sw_format == AV_PIX_FMT_NV12)

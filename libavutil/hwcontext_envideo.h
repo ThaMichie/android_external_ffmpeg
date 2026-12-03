@@ -25,6 +25,16 @@
 
 #include "hwcontext.h"
 
+/**
+ * @file
+ * Besides software frames, av_hwframe_transfer_data() downloads envideo frames into a
+ * caller-allocated AV_PIX_FMT_DRM_PRIME frame (data[0] an AVDRMFrameDescriptor, no
+ * hw_frames_ctx): VIC writes the frame straight into that dma-buf, with no copy through
+ * system memory. Only NV12 frames, into one pitch-linear NV12 layer whose pitch and plane
+ * offsets are multiples of 256; AVERROR(ENOSYS) otherwise, so callers can fall back to a
+ * software frame. The frame is complete in the dma-buf when the call returns.
+ */
+
 typedef struct AVEnvideoDeviceContext {
     /**
      * Pointer to the root device object
