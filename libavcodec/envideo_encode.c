@@ -39,7 +39,7 @@
 #define STATUS_SIZE  (2 << 20)   /* the firmware writes per-slice data after the picture's */
 #define RC_BUF_SIZE  (256 << 10)
 
-static EnvideoMap *envideo_encode_new_map(FFEnvideoEncodeContext *ctx, size_t size)
+EnvideoMap *ff_envideo_encode_new_map(FFEnvideoEncodeContext *ctx, size_t size)
 {
     EnvideoMap *m;
     if (envideo_map_create(ctx->device, &m, size, ENVIDEO_MAP_ALIGN,
@@ -54,7 +54,7 @@ static EnvideoMap *envideo_encode_new_map(FFEnvideoEncodeContext *ctx, size_t si
     return m;
 }
 
-static void envideo_encode_free_map(EnvideoMap **m)
+void ff_envideo_encode_free_map(EnvideoMap **m)
 {
     if (*m)
         envideo_map_destroy(*m);
@@ -70,9 +70,9 @@ static int envideo_encode_init_picture(AVCodecContext *avctx, FFHWBaseEncodePict
     priv->job_ref = av_envideo_job_pool_get(&ctx->pool, &new_buffer);
     if (!priv->job_ref)
         return AVERROR(ENOMEM);
-    priv->status    = envideo_encode_new_map(ctx, STATUS_SIZE);
-    priv->bitstream = envideo_encode_new_map(ctx, ctx->bitstream_size);
-    priv->recon     = envideo_encode_new_map(ctx, ctx->recon_size);
+    priv->status    = ff_envideo_encode_new_map(ctx, STATUS_SIZE);
+    priv->bitstream = ff_envideo_encode_new_map(ctx, ctx->bitstream_size);
+    priv->recon     = ff_envideo_encode_new_map(ctx, ctx->recon_size);
     if (!priv->status || !priv->bitstream || !priv->recon)
         return AVERROR(ENOMEM);
     return ctx->codec->init_picture ? ctx->codec->init_picture(avctx, pic) : 0;
@@ -128,6 +128,11 @@ static int envideo_encode_issue(AVCodecContext *avctx, FFHWBaseEncodePicture *pi
     }
     REL(NVENC_SET_IN_CUR_PIC,          evframe->map, 0);
     REL(NVENC_SET_IN_CUR_PIC_CHROMA_U, evframe->map, in->data[1] - in->data[0]);
+    if (ctx->codec->push_methods) {
+        int err = ctx->codec->push_methods(avctx, pic, cb);
+        if (err < 0)
+            return err;
+    }
     VAL(NVENC_EXECUTE, NVENC_EXECUTE_AWAKEN);
 #undef VAL
 #undef REL
@@ -152,6 +157,12 @@ static int envideo_encode_output(AVCodecContext *avctx, FFHWBaseEncodePicture *p
     }
     /* the engine is done: hw_base_encode may free the picture and finish the stream */
     pic->encode_complete = 1;
+    if (ctx->codec->output) {
+        err = ctx->codec->output(avctx, pic, pkt);
+        if (err < 0)
+            return err;
+        return ff_hw_base_encode_set_output_property(&ctx->base, avctx, pic, pkt, 0);
+    }
     if (stat->error_status != 2 || stat->ucode_error_status) {
         av_log(avctx, AV_LOG_ERROR, "Picture %"PRId64": firmware status %u, code 0x%x.\n",
                pic->encode_order, stat->error_status, stat->ucode_error_status);
@@ -165,7 +176,8 @@ static int envideo_encode_output(AVCodecContext *avctx, FFHWBaseEncodePicture *p
         return AVERROR_EXTERNAL;
 
     /* parameter sets before every IDR unless the caller takes them as extradata */
-    if (pic->type == FF_HW_PICTURE_TYPE_IDR && !(avctx->flags & AV_CODEC_FLAG_GLOBAL_HEADER)) {
+    if (pic->type == FF_HW_PICTURE_TYPE_IDR && ctx->codec->write_headers &&
+        !(avctx->flags & AV_CODEC_FLAG_GLOBAL_HEADER)) {
         hlen = sizeof(headers);
         err = ctx->codec->write_headers(avctx, headers, &hlen);
         if (err < 0)
@@ -181,13 +193,16 @@ static int envideo_encode_output(AVCodecContext *avctx, FFHWBaseEncodePicture *p
 
 static int envideo_encode_free_picture(AVCodecContext *avctx, FFHWBaseEncodePicture *pic)
 {
+    FFEnvideoEncodeContext *ctx = avctx->priv_data;
     FFEnvideoEncodePicture *priv = pic->priv;
     if (!priv)
         return 0;
+    if (ctx->codec->free_picture)
+        ctx->codec->free_picture(avctx, pic);
     av_buffer_unref(&priv->job_ref);
-    envideo_encode_free_map(&priv->status);
-    envideo_encode_free_map(&priv->bitstream);
-    envideo_encode_free_map(&priv->recon);
+    ff_envideo_encode_free_map(&priv->status);
+    ff_envideo_encode_free_map(&priv->bitstream);
+    ff_envideo_encode_free_map(&priv->recon);
     return 0;
 }
 
@@ -249,14 +264,14 @@ int ff_envideo_encode_init(AVCodecContext *avctx, const FFEnvideoEncodeType *cod
     /* 192 bytes per macroblock for one row more than the picture (at least 256 KiB) */
     ctx->history_size    = FFMAX((size_t)RC_BUF_SIZE, FFALIGN((size_t)192 * mbs_w * (mbs_h + 1), 4096));
 
-    ctx->history    = envideo_encode_new_map(ctx, ctx->history_size);
-    ctx->rc_process = envideo_encode_new_map(ctx, RC_BUF_SIZE);
-    ctx->rcdata     = envideo_encode_new_map(ctx, RC_BUF_SIZE);
-    ctx->coloc      = envideo_encode_new_map(ctx, FFMAX((size_t)mbs_w * (mbs_h + 1) * 64, (size_t)RC_BUF_SIZE));
+    ctx->history    = ff_envideo_encode_new_map(ctx, ctx->history_size);
+    ctx->rc_process = ff_envideo_encode_new_map(ctx, RC_BUF_SIZE);
+    ctx->rcdata     = ff_envideo_encode_new_map(ctx, RC_BUF_SIZE);
+    ctx->coloc      = ff_envideo_encode_new_map(ctx, FFMAX((size_t)mbs_w * (mbs_h + 1) * 64, (size_t)RC_BUF_SIZE));
     /* 4 bytes per unit of a row (rounded up to 4) for one row more than the picture */
     for (int i = 0; i < 2; i++)
-        ctx->mepred[i] = envideo_encode_new_map(ctx, FFMAX((size_t)FFALIGN(mepred_units, 4) *
-                                                           (mepred_rows + 1) * 4, 4096));
+        ctx->mepred[i] = ff_envideo_encode_new_map(ctx, FFMAX((size_t)FFALIGN(mepred_units, 4) *
+                                                              (mepred_rows + 1) * 4, 4096));
     if (!ctx->history || !ctx->rc_process || !ctx->rcdata || !ctx->coloc ||
         !ctx->mepred[0] || !ctx->mepred[1])
         return AVERROR(ENOMEM);
@@ -271,7 +286,7 @@ int ff_envideo_encode_write_extradata(AVCodecContext *avctx, size_t max_len)
     size_t len = max_len;
     int err;
 
-    if (!(avctx->flags & AV_CODEC_FLAG_GLOBAL_HEADER))
+    if (!(avctx->flags & AV_CODEC_FLAG_GLOBAL_HEADER) || !ctx->codec->write_headers)
         return 0;
     avctx->extradata = av_mallocz(max_len + AV_INPUT_BUFFER_PADDING_SIZE);
     if (!avctx->extradata)
@@ -291,12 +306,12 @@ int ff_envideo_encode_close(AVCodecContext *avctx)
     if (ctx->pool_ready)
         av_envideo_job_pool_uninit(&ctx->pool);
     ctx->pool_ready = 0;
-    envideo_encode_free_map(&ctx->history);
-    envideo_encode_free_map(&ctx->rc_process);
-    envideo_encode_free_map(&ctx->rcdata);
-    envideo_encode_free_map(&ctx->coloc);
-    envideo_encode_free_map(&ctx->mepred[0]);
-    envideo_encode_free_map(&ctx->mepred[1]);
+    ff_envideo_encode_free_map(&ctx->history);
+    ff_envideo_encode_free_map(&ctx->rc_process);
+    ff_envideo_encode_free_map(&ctx->rcdata);
+    ff_envideo_encode_free_map(&ctx->coloc);
+    ff_envideo_encode_free_map(&ctx->mepred[0]);
+    ff_envideo_encode_free_map(&ctx->mepred[1]);
     if (ctx->channel)
         envideo_channel_destroy(ctx->channel);
     ctx->channel = NULL;

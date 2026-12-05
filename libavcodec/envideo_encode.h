@@ -82,8 +82,17 @@ typedef struct FFEnvideoEncodeType {
                        const AVEnvideoFrame *in, int in_pitch);
     /* value of method 0x700 */
     uint32_t (*control_params)(AVCodecContext *avctx, FFHWBaseEncodePicture *pic);
-    /* parameter sets, written before IDR pictures and as extradata */
+    /* parameter sets, written before IDR pictures and as extradata; NULL if the codec has none */
     int (*write_headers)(AVCodecContext *avctx, uint8_t *data, size_t *len);
+    /* codec-specific buffer methods, pushed after the common ones and before EXECUTE; may be NULL */
+    int (*push_methods)(AVCodecContext *avctx, FFHWBaseEncodePicture *pic, EnvideoCmdbuf *cb);
+    /*
+     * build the packet from the status and bitstream buffers once the picture is done; NULL
+     * for the common status layout (nvenc_pic_stat_s) and one bitstream buffer
+     */
+    int (*output)(AVCodecContext *avctx, FFHWBaseEncodePicture *pic, AVPacket *pkt);
+    /* release the codec's per-picture data; may be NULL */
+    void (*free_picture)(AVCodecContext *avctx, FFHWBaseEncodePicture *pic);
 } FFEnvideoEncodeType;
 
 typedef struct FFEnvideoEncodeContext {
@@ -121,6 +130,9 @@ int ff_envideo_encode_init(AVCodecContext *avctx, const FFEnvideoEncodeType *cod
                            int coded_width, int coded_height,
                            int mepred_units, int mepred_rows);
 int ff_envideo_encode_close(AVCodecContext *avctx);
+/* a zeroed buffer of 'size' bytes, mapped for the CPU and pinned to the NVENC channel */
+EnvideoMap *ff_envideo_encode_new_map(FFEnvideoEncodeContext *ctx, size_t size);
+void ff_envideo_encode_free_map(EnvideoMap **m);
 int ff_envideo_encode_receive_packet(AVCodecContext *avctx, AVPacket *pkt);
 /* write the codec's parameter sets as extradata when the caller asks for global headers */
 int ff_envideo_encode_write_extradata(AVCodecContext *avctx, size_t max_len);
