@@ -132,6 +132,45 @@ static void envideo_encode_h264_fill_rc(AVCodecContext *avctx, nvenc_h264_rc_s *
     rc->iSizeRatioY = 1;
 }
 
+/*
+ * Motion search for a P picture: temporal, spatial and constant (0,0) hints on stamps 1,
+ * 3 and 4, each searched; six stamp shapes; vectors within +-128 pixels; quarter-pel
+ * refinement of the search candidates; MV cost in both pipes; a 110-macroblock search
+ * cache. With an all-zero block the engine codes every macroblock intra.
+ */
+static void envideo_encode_h264_fill_me(nvenc_h264_me_control_s *me)
+{
+    static const struct { uint32_t m0, m1; uint8_t h, v; } shapes[6] = {
+        { 0x1C080000, 0x00000008, 0, 1 }, { 0x1C080000, 0x00000008, 0, 1 },
+        { 0x0C0C0000, 0x00000000, 0, 1 }, { 0x1C080000, 0x00000008, 1, 1 },
+        { 0x1C0C0881, 0x81080818, 0, 1 }, { 0x0C0C0000, 0x00000000, 1, 1 },
+    };
+    nvenc_h264_me_stamp_s *sh[6] = { &me->shape0, &me->shape1, &me->shape2,
+                                     &me->shape3, &me->shape4, &me->shape5 };
+
+    me->predsrc.self_temporal_enable  = me->predsrc.self_temporal_search = 1;
+    me->predsrc.self_temporal_stamp_l0 = me->predsrc.self_temporal_stamp_l1 = 1;
+    me->predsrc.self_spatial_enable   = me->predsrc.self_spatial_search  = 1;
+    me->predsrc.self_spatial_stamp_l0 = me->predsrc.self_spatial_stamp_l1 = 3;
+    me->predsrc.const_mv_enable       = me->predsrc.const_mv_search      = 1;
+    me->predsrc.const_mv_stamp_l0     = me->predsrc.const_mv_stamp_l1    = 4;
+    for (int i = 0; i < 6; i++) {
+        sh[i]->bitmask[0] = shapes[i].m0;
+        sh[i]->bitmask[1] = shapes[i].m1;
+        sh[i]->hor_adjust = shapes[i].h;
+        sh[i]->ver_adjust = shapes[i].v;
+    }
+    me->limit_mv.mv_limit_enable = 1;
+    me->limit_mv.left_mvx_int = -128;
+    me->limit_mv.right_mvx_int = 127;
+    me->limit_mv.top_mvy_int  = -128;
+    me->limit_mv.bottom_mvy_int = 127;
+    me->refinement_mode         = 1;
+    me->refine_on_search_enable = 1;
+    me->fps_mvcost = me->sps_mvcost = me->sps_cost_func = 1;
+    me->mbc_mb_size = 110;
+}
+
 static void envideo_encode_h264_fill_setup(AVCodecContext *avctx, FFHWBaseEncodePicture *pic,
                                            uint8_t *base, const AVEnvideoFrame *in, int in_pitch)
 {
@@ -142,6 +181,7 @@ static void envideo_encode_h264_fill_setup(AVCodecContext *avctx, FFHWBaseEncode
     const H264RawPPS *pps = &ctx->units.raw_pps;
     nvenc_h264_drv_pic_setup_s *s  = (void *)base;
     nvenc_h264_slice_control_s *sl = (void *)(base + SETUP_OFF_SLICE);
+    nvenc_h264_me_control_s    *me = (void *)(base + SETUP_OFF_ME);
     nvenc_h264_md_control_s    *md = (void *)(base + SETUP_OFF_MD);
     nvenc_h264_pic_control_s   *pc = &s->pic_control;
     int is_p = pic->type == FF_HW_PICTURE_TYPE_P;
@@ -205,10 +245,10 @@ static void envideo_encode_h264_fill_setup(AVCodecContext *avctx, FFHWBaseEncode
     pc->idr_pic_id           = hp->idr_pic_id;
     pc->slice_mode           = 1;   /* static slices from the control array */
     pc->e4byteStartCode      = 1;
-    pc->base_view            = 1;
+    pc->ipcm_rewind_enable   = 1;
     pc->mpec_threshold       = ctx->mb_width;
-    memset(pc->l0, -1, sizeof(pc->l0));
-    memset(pc->l1, -1, sizeof(pc->l1));
+    memset(pc->l0, 0xfe, sizeof(pc->l0));   /* unused list entries */
+    memset(pc->l1, 0xfe, sizeof(pc->l1));
     if (is_p) {
         pc->l0[0]          = 0;     /* reference slot 0: method 0x400 */
         pc->temp_dist_l0[0] = 1;
@@ -223,12 +263,14 @@ static void envideo_encode_h264_fill_setup(AVCodecContext *avctx, FFHWBaseEncode
     md->intra_luma16x16_mode_enable = 0xf;
     md->intra_chroma_mode_enable    = 0xf;
     md->ip_search_mode              = pps->transform_8x8_mode_flag ? 0x7 : 0x5;
-    md->early_intra_mode_control    = 3;
+    md->intra_nxn_bias_multiplier       = 24;
+    md->intra_most_prob_bias_multiplier = 4;
     if (is_p) {
         md->l0_part_16x16_enable = md->l0_part_16x8_enable = 1;
         md->l0_part_8x16_enable  = md->l0_part_8x8_enable  = 1;
         md->pskip_enable  = 1;
         md->mv_cost_enable = 1;
+        envideo_encode_h264_fill_me(me);
     }
 }
 
@@ -251,7 +293,12 @@ static int envideo_encode_h264_init_picture(AVCodecContext *avctx, FFHWBaseEncod
 static uint32_t envideo_encode_h264_control_params(AVCodecContext *avctx, FFHWBaseEncodePicture *pic)
 {
     EnvideoEncodeH264Context *ctx = avctx->priv_data;
+    /*
+     * FORCE_OUT_PIC: without it the engine completes the picture but never writes the
+     * reconstruction, so every later P picture predicts from an empty reference.
+     */
     return NVENC_CTRL_CODEC_H264 | NVENC_CTRL_SUBFRAME(1) |
+           (pic->type != FF_HW_PICTURE_TYPE_B ? NVENC_CTRL_FORCE_OUT_PIC : 0) |
            NVENC_CTRL_RC_MODE(ctx->fw_rc ? ctx->fw_rc | (ctx->fw_rc_rows ? 0x10 : 0) : 0);
 }
 

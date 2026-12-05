@@ -35,6 +35,7 @@
 #define   NVENC_EXECUTE_AWAKEN          (1u << 8)
 #define NVENC_SET_IN_REF_PIC_LUMA(i)    (0x400 + 4 * (i))
 #define NVENC_SET_CONTROL_PARAMS        0x700
+#define   NVENC_CTRL_FORCE_OUT_PIC      (1u << 8)
 #define   NVENC_CTRL_SUBFRAME(m)        ((uint32_t)(m) << 17)
 #define   NVENC_CTRL_RC_MODE(m)         ((uint32_t)(m) << 24)
 #define NVENC_SET_PICTURE_INDEX         0x704
