@@ -528,15 +528,35 @@ static int envideo_transfer_data_cpu(AVHWFramesContext *ctx, AVFrame *dst, const
 /* VIC surface geometry of one side of a transfer */
 typedef struct EnvideoVicSurface {
     bool tiled;
-    int  pitch;       /* bytes per luma row (NV12: also per chroma row) */
-    int  rows;        /* allocated luma rows */
+    int  pitch;        /* bytes per luma row */
+    int  rows;         /* allocated luma rows */
+    /*
+     * 8-bit 4:2:0 layout, NVB0B6_T_*: 0 is NV12 (Y8___U8V8_N420). Three-plane
+     * layouts (Y8___U8___V8_N420) have a U and a V plane with chroma_pitch each.
+     */
+    int  format;
+    int  chroma_pitch; /* bytes per chroma row, 0: the luma pitch */
 } EnvideoVicSurface;
+
+static int envideo_vic_format(const EnvideoVicSurface *s) {
+    return s->format ? s->format : NVB0B6_T_Y8___U8V8_N420;
+}
+
+static bool envideo_vic_is_planar(const EnvideoVicSurface *s) {
+    return envideo_vic_format(s) == NVB0B6_T_Y8___U8___V8_N420;
+}
+
+/* Chroma width as VIC counts it: chroma samples (planar) or U/V pairs per row */
+static int envideo_vic_chroma_width(const EnvideoVicSurface *s) {
+    int pitch = s->chroma_pitch ? s->chroma_pitch : s->pitch;
+    return envideo_vic_is_planar(s) ? pitch : pitch / 2;
+}
 
 static void envideo_vic_prepare_config(VicConfigStruct *config, int width, int height,
                                        const EnvideoVicSurface *in, const EnvideoVicSurface *out,
                                        enum AVChromaLocation chroma_loc)
 {
-    /* NV12 only: 1-byte luma samples, 2-byte chroma pairs */
+    /* 8-bit 4:2:0 only, at the same size on both sides: no scaling, no colour conversion */
     *config = (VicConfigStruct){
         .pipeConfig = {
             .DownsampleHoriz            = 1 << 2, /* U9.2 */
@@ -550,14 +570,14 @@ static void envideo_vic_prepare_config(VicConfigStruct *config, int width, int h
             .TargetRectBottom           = height - 1,
         },
         .outputSurfaceConfig = {
-            .OutPixelFormat             = NVB0B6_T_Y8___U8V8_N420,
+            .OutPixelFormat             = envideo_vic_format(out),
             .OutSurfaceWidth            = width  - 1,
             .OutSurfaceHeight           = height - 1,
             .OutBlkKind                 = out->tiled ? NVB0B6_BLK_KIND_GENERIC_16Bx2 : NVB0B6_BLK_KIND_PITCH,
             .OutBlkHeight               = out->tiled ? 1 : 0, /* GOB height 2 */
             .OutLumaWidth               = out->pitch - 1,
             .OutLumaHeight              = out->rows - 1,
-            .OutChromaWidth             = out->pitch / 2 - 1,
+            .OutChromaWidth             = envideo_vic_chroma_width(out) - 1,
             .OutChromaHeight            = out->rows  / 2 - 1,
         },
         .slotStruct = {
@@ -579,7 +599,7 @@ static void envideo_vic_prepare_config(VicConfigStruct *config, int width, int h
                     .DestRectBottom     = height - 1,
                 },
                 .slotSurfaceConfig = {
-                    .SlotPixelFormat    = NVB0B6_T_Y8___U8V8_N420,
+                    .SlotPixelFormat    = envideo_vic_format(in),
                     .SlotChromaLocHoriz = (chroma_loc == AVCHROMA_LOC_TOPLEFT ||
                                            chroma_loc == AVCHROMA_LOC_LEFT    ||
                                            chroma_loc == AVCHROMA_LOC_BOTTOMLEFT) ? 0 : 1,
@@ -594,7 +614,7 @@ static void envideo_vic_prepare_config(VicConfigStruct *config, int width, int h
                     .SlotSurfaceHeight  = height - 1,
                     .SlotLumaWidth      = in->pitch - 1,
                     .SlotLumaHeight     = in->rows  - 1,
-                    .SlotChromaWidth    = in->pitch / 2 - 1,
+                    .SlotChromaWidth    = envideo_vic_chroma_width(in) - 1,
                     .SlotChromaHeight   = in->rows  / 2 - 1,
                 },
             },
@@ -637,17 +657,18 @@ fail:
 }
 
 /*
- * One NV12 VIC job: converts the input surface (luma at in_off[0], chroma at in_off[1]
- * of in_map) into the output surface, after the frame's former operations (wait_fence),
+ * One 8-bit 4:2:0 VIC job: converts the input surface (luma at in_off[0], chroma at
+ * in_off[1], and V at in_off[2] for three-plane layouts, of in_map) into the output
+ * surface, after the frame's former operations (wait_fence),
  * and waits for it. Both maps must be pinned to the VIC channel. Called with
  * staging_lock held (it serialises the VIC jobs). Used by the DRM PRIME downloads; the
  * staging transfers keep their own copy of the job until this path has been tested.
  */
 static int envideo_vic_run(AVHWFramesContext *ctx, int width, int height,
                            enum AVChromaLocation chroma_loc, EnvideoFence wait_fence,
-                           EnvideoMap *in_map, const uint32_t in_off[2],
+                           EnvideoMap *in_map, const uint32_t in_off[3],
                            const EnvideoVicSurface *in_surf,
-                           EnvideoMap *out_map, const uint32_t out_off[2],
+                           EnvideoMap *out_map, const uint32_t out_off[3],
                            const EnvideoVicSurface *out_surf, EnvideoFence *fence)
 {
     EnvideoDevicePriv       *priv = ctx->device_ctx->hwctx;
@@ -695,14 +716,15 @@ static int envideo_vic_run(AVHWFramesContext *ctx, int width, int height,
              DRF_NUM(B0B6_VIDEO_COMPOSITOR, _SET_CONTROL_PARAMS, _CONFIG_STRUCT_SIZE, sizeof(VicConfigStruct) >> 4)));
     VIC_PUSH(envideo_cmdbuf_push_reloc(cmdbuf, NVB0B6_VIDEO_COMPOSITOR_SET_CONFIG_STRUCT_OFFSET,
                                        job->input_map, VIC_SETUP_OFF, EnvideoRelocType_Default, 8));
-    for (i = 0; i < 2; ++i) {
+    /* Luma, chroma (U), and V for three-plane layouts */
+    for (i = 0; i < (envideo_vic_is_planar(in_surf) ? 3 : 2); ++i)
         VIC_PUSH(envideo_cmdbuf_push_reloc(cmdbuf, NVB0B6_VIDEO_COMPOSITOR_SET_SURFACE0_LUMA_OFFSET(0) + i * sizeof(uint32_t),
                                            in_map, in_off[i],
                                            in_surf->tiled ? EnvideoRelocType_Tiled : EnvideoRelocType_Pitch, 8));
+    for (i = 0; i < (envideo_vic_is_planar(out_surf) ? 3 : 2); ++i)
         VIC_PUSH(envideo_cmdbuf_push_reloc(cmdbuf, NVB0B6_VIDEO_COMPOSITOR_SET_OUTPUT_SURFACE_LUMA_OFFSET + i * sizeof(uint32_t),
                                            out_map, out_off[i],
                                            out_surf->tiled ? EnvideoRelocType_Tiled : EnvideoRelocType_Pitch, 8));
-    }
     VIC_PUSH(envideo_cmdbuf_push_value(cmdbuf, NVB0B6_VIDEO_COMPOSITOR_EXECUTE,
              DRF_DEF(B0B6_VIDEO_COMPOSITOR, _EXECUTE, _AWAKEN, _ENABLE)));
 #undef VIC_PUSH
@@ -934,7 +956,7 @@ static int envideo_transfer_to_drm(AVHWFramesContext *ctx, AVFrame *dst, const A
     int width  = FFMIN(dst->width,  src->width);
     int height = FFALIGN(FFMIN(dst->height, src->height), 2);
     EnvideoVicSurface hw_surf, out_surf;
-    uint32_t hw_off[2], out_off[2];
+    uint32_t hw_off[3] = { 0 }, out_off[3] = { 0 };
     EnvideoMap *out_map;
     EnvideoFence fence;
     ptrdiff_t pitch;
