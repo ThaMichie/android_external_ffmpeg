@@ -204,8 +204,17 @@ static void rc_params(AVCodecContext *avctx, double *drain, double *buf)
 {
     double fps  = avctx->framerate.num > 0 ? av_q2d(avctx->framerate) : 30.0;
     double rate = avctx->bit_rate > 0 ? avctx->bit_rate : 2000000;
+    EnvideoEncodeH264Context *ctx = avctx->priv_data;
     *drain = rate / fps;
     *buf   = avctx->rc_buffer_size > 0 ? avctx->rc_buffer_size : rate;   /* default 1 s */
+    /*
+     * Constant bitrate: no 1 s window may carry more than 15 % over the target (CDD 5.2; CTS
+     * VideoEncoderTargetBitrateTest checks every sliding 1 s window). A window can exceed the
+     * target by as much as the buffer fills up in it (at most 90 % of the buffer here), so
+     * model a buffer of 0.16 s of the bitrate, whatever larger one the caller allows.
+     */
+    if (ctx->rc_mode == RC_CBR || ctx->rc_mode == RC_CBR_FD)
+        *buf = FFMIN(*buf, 0.16 * rate);
 }
 
 /*
