@@ -7,6 +7,11 @@
 cc_library_shared {
     name: "libavcodec",
     defaults: ["ffmpeg_defaults"],
+    cflags: [
+        // envideo's nvenc_drv.h (NVIDIA's class header, used by the envideo
+        // encoders) tests undefined NV_NVENC_* macros with #elif; -Wundef from
+        // ffmpeg_defaults warns there, as with FFmpeg's own build, without -Werror
+    ],
     static_libs: [
         "libdav1d",
     ],
@@ -412,6 +417,10 @@ cc_library_shared {
         "elsdec.c",
         "encode.c",
         "envideo_decode.c",
+        "envideo_encode.c",
+        "envideo_encode_h264.c",
+        "envideo_encode_h265.c",
+        "envideo_rc.c",
         "envideo_h264.c",
         "envideo_hevc.c",
         "envideo_mjpeg.c",
@@ -564,6 +573,9 @@ cc_library_shared {
         "huffyuvdsp.c",
         "huffyuvenc.c",
         "huffyuvencdsp.c",
+        "hw_base_encode.c",
+        "hw_base_encode_h264.c",
+        "hw_base_encode_h265.c",
         "idcinvideo.c",
         "idctdsp.c",
         "iff.c",
