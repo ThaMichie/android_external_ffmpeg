@@ -258,8 +258,18 @@ static int envideo_encode_h264_choose_qp(AVCodecContext *avctx, FFHWBaseEncodePi
     target = FFMAX(target, 0.1 * drain);
 
     qp = lrint(4 + 6 * log2(ctx->rc_c[t] / target));
-    if (ctx->rc_qp[t] >= 0 && level < 0.8 * buf)     /* no pumping unless the buffer is filling up */
-        qp = av_clip(qp, ctx->rc_qp[t] - 3, ctx->rc_qp[t] + 3);
+    /*
+     * At most 3 below the last picture of the type: bits do not follow 1/qstep over a wide
+     * QP range (run rctrace-base, noisy texture: P at QP 31 took 24 kbit, the next one at
+     * QP 20 2.26 Mbit, 25x the estimate), so the estimate is only trusted near the QP it
+     * was measured at. Upward the same limit holds unless the buffer is filling up: then
+     * the QP rises as far as the buffer needs.
+     */
+    if (ctx->rc_qp[t] >= 0) {
+        qp = FFMAX(qp, ctx->rc_qp[t] - 3);
+        if (level < 0.8 * buf)
+            qp = FFMIN(qp, ctx->rc_qp[t] + 3);
+    }
     /*
      * I pictures at most 4 below the P pictures' QP (run s23: free I QP went down to 11 and
      * overflowed the buffer at every GOP start)
@@ -562,23 +572,30 @@ static av_cold int envideo_encode_h264_init(AVCodecContext *avctx)
         return AVERROR(EINVAL);
     }
     /*
-     * Starting complexities per pixel, on the high side: too low a guess codes the first
-     * pictures at the lowest QP and overfills the buffer (run s30, QCIF: 2.8x more than the
-     * 320x240-based guess); too high costs a few pictures of quality. They adapt from the
-     * first pictures.
+     * Starting complexities per pixel (bits x qstep), on the high side: too low a guess codes
+     * the first pictures at too low a QP and overfills the buffer (run s30, QCIF: 2.8x more
+     * than the 320x240-based guess; run rctrace-base, 1080p noisy texture: the first IDR
+     * measured 9.0 per pixel against a guess of 4.0 and took 1.84 Mbit for a 0.82 Mbit
+     * budget); too high costs one IDR some quality. The first IDR's QP thus follows from the
+     * bitrate per pixel: its budget is the buffer's free part plus one picture. They adapt
+     * from the first pictures.
      */
-    ctx->rc_c[0]  = 4.0 * avctx->width * avctx->height;
+    ctx->rc_c[0]  = 10.0 * avctx->width * avctx->height;
     ctx->rc_c[1]  = 1.0 * avctx->width * avctx->height;
     ctx->rc_qp[0] = ctx->rc_qp[1] = -1;
     /*
-     * The decoder starts once its buffer is as full as the client says, else half full
-     * (run s23: starting from an empty encoder-side buffer spent that half at once)
+     * The decoder starts once its buffer is as full as the client says, else 90 % full (the
+     * usual HRD initial delay, as x264 and libavcodec's rate control start): the encoder-side
+     * buffer holds 10 %, and the first IDR may use the other 80 % plus its own picture's
+     * drain. A 1 s window still exceeds the target by at most the 90 % swing of the buffer
+     * (0.16 s for CBR: 14.4 %). Run s23 (half of a 1 s buffer spent at once from empty)
+     * predates the 0.16 s CBR buffer.
      */
     {
         double drain, buf;
         rc_params(avctx, &drain, &buf);
         ctx->rc_fill = avctx->rc_initial_buffer_occupancy > 0 ?
-                       FFMAX(0, buf - avctx->rc_initial_buffer_occupancy) : 0.5 * buf;
+                       FFMAX(0, buf - avctx->rc_initial_buffer_occupancy) : 0.1 * buf;
     }
 
     err = ff_cbs_init(&ctx->cbc, AV_CODEC_ID_H264, avctx);
