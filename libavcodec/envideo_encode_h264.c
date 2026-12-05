@@ -86,6 +86,7 @@ typedef struct EnvideoEncodeH264Context {
     int rc_qp[2];                    /* last QP per type */
     double rc_fill;                  /* buffer fullness, bits */
     double rc_pending;               /* expected bits of pictures on the engine */
+    double rc_buf;                   /* buffer size the fullness refers to */
 
     FFHWBaseEncodeH264 units;
     CodedBitstreamContext *cbc;
@@ -224,6 +225,15 @@ static int envideo_encode_h264_choose_qp(AVCodecContext *avctx, FFHWBaseEncodePi
         return hp->qp;
     }
     rc_params(avctx, &drain, &buf);
+    /*
+     * A new buffer size (the client changed the bitrate, and the buffer with it): keep the
+     * fullness as a share of the buffer (run s30: kept in bits, a 4 -> 2 Mbit/s change read
+     * as a full buffer and the next second came out at 1.4 Mbit/s)
+     */
+    if (ctx->rc_buf > 0 && buf != ctx->rc_buf) {
+        ctx->rc_fill *= buf / ctx->rc_buf;
+    }
+    ctx->rc_buf = buf;
     ratio  = av_clipd(ctx->rc_c[0] / ctx->rc_c[1], 1.0, 20.0);
     gop    = avctx->gop_size > 0 ? avctx->gop_size : 1e6;
     mean_w = (ratio + (gop - 1)) / gop;
@@ -533,9 +543,14 @@ static av_cold int envideo_encode_h264_init(AVCodecContext *avctx)
         av_log(avctx, AV_LOG_ERROR, "Rate control needs a bitrate.\n");
         return AVERROR(EINVAL);
     }
-    /* starting complexities per pixel (run s18/s19 at QP 26); they adapt from the first pictures */
-    ctx->rc_c[0]  = 1.4  * avctx->width * avctx->height;
-    ctx->rc_c[1]  = 0.35 * avctx->width * avctx->height;
+    /*
+     * Starting complexities per pixel, on the high side: too low a guess codes the first
+     * pictures at the lowest QP and overfills the buffer (run s30, QCIF: 2.8x more than the
+     * 320x240-based guess); too high costs a few pictures of quality. They adapt from the
+     * first pictures.
+     */
+    ctx->rc_c[0]  = 4.0 * avctx->width * avctx->height;
+    ctx->rc_c[1]  = 1.0 * avctx->width * avctx->height;
     ctx->rc_qp[0] = ctx->rc_qp[1] = -1;
     /*
      * The decoder starts once its buffer is as full as the client says, else half full
