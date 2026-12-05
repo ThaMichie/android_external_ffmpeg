@@ -33,6 +33,15 @@
  * system memory. Only NV12 frames, into one pitch-linear NV12 layer whose pitch and plane
  * offsets are multiples of 256; AVERROR(ENOSYS) otherwise, so callers can fall back to a
  * software frame. The frame is complete in the dma-buf when the call returns.
+ *
+ * The other way round, av_hwframe_transfer_data() uploads a caller-provided
+ * AV_PIX_FMT_DRM_PRIME frame (data[0] an AVDRMFrameDescriptor, no hw_frames_ctx) into an
+ * NV12 envideo frame: VIC reads the dma-buf, e.g. a buffer a client filled, without a CPU
+ * pass over the pixels. One pitch-linear layer of NV12, NV21, YUV420 or YVU420 in one
+ * object, plane offsets multiples of 256 and pitches multiples of the device option
+ * vic_read_align (default 256); AVERROR(ENOSYS) otherwise. Only the rectangle both frames
+ * have is written; the destination's other rows and columns keep their content. The
+ * frame is complete when the call returns.
  */
 
 typedef struct AVEnvideoDeviceContext {

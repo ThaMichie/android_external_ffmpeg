@@ -38,6 +38,7 @@
 #include "intmath.h"
 
 #include <errno.h>
+#include <stdlib.h>
 #include <unistd.h>
 #include <sys/stat.h>
 
@@ -93,6 +94,9 @@ typedef struct EnvideoDevicePriv {
         EnvideoMap *map;
     } imports[ENVIDEO_MAX_IMPORTS];
     int next_import;
+
+    /* Pitch alignment VIC is given pitch-linear dma-buf sources with (uploads) */
+    int vic_read_align;
 } EnvideoDevicePriv;
 
 #define VIC_SETUP_OFF  0
@@ -244,6 +248,22 @@ static int envideo_dev_create(AVHWDeviceContext *ctx, const char *device,
             av_log(ctx, AV_LOG_ERROR, "Unknown transfer method '%s' (auto, copy, vic, cpu)\n", e->value);
             return AVERROR(EINVAL);
         }
+    }
+
+    /*
+     * vic_read_align=N: the pitch alignment uploads from DRM PRIME frames ask of the
+     * source dma-buf. 256 as for VIC writes; whether VIC reads take less is for the
+     * hardware to show (plane addresses stay 256-byte aligned either way).
+     */
+    priv->vic_read_align = 256;
+    e = av_dict_get(opts, "vic_read_align", NULL, 0);
+    if (e) {
+        int align = atoi(e->value);
+        if (align < 16 || align > 4096 || (align & (align - 1))) {
+            av_log(ctx, AV_LOG_ERROR, "Invalid vic_read_align '%s' (a power of two, 16 to 4096)\n", e->value);
+            return AVERROR(EINVAL);
+        }
+        priv->vic_read_align = align;
     }
 
     return envideo_device_create(&hwctx->device);
@@ -1019,6 +1039,114 @@ end:
     return err;
 }
 
+/*
+ * Upload from a DRM PRIME frame without a copy: VIC reads the source dma-buf (e.g. the
+ * gralloc buffer of a Codec2 encoder input block, which the client filled) and writes
+ * the envideo frame in its own layout, in one pass and with no CPU access to the pixels.
+ * The source must be one pitch-linear 8-bit 4:2:0 layer in one object: NV12, NV21,
+ * YUV420 (I420) or YVU420 (YV12), its pitches multiples of vic_read_align (256 unless
+ * set) and its plane offsets of 256 bytes; otherwise ENOSYS, and the caller uploads
+ * through system memory. Only the rectangle both frames have is written (rounded up to
+ * even rows); the rest of the destination is left as it was. The frame is complete
+ * when this returns.
+ */
+static int envideo_transfer_from_drm(AVHWFramesContext *ctx, AVFrame *dst, const AVFrame *src) {
+    EnvideoDevicePriv *priv = ctx->device_ctx->hwctx;
+    const AVDRMFrameDescriptor *desc = (const AVDRMFrameDescriptor *)src->data[0];
+    const AVDRMLayerDescriptor *layer;
+    AVEnvideoFrame *evframe = (AVEnvideoFrame *)dst->buf[0]->data;
+    int width  = FFMIN(dst->width,  src->width);
+    int height = FFALIGN(FFMIN(dst->height, src->height), 2);
+    int align  = priv->vic_read_align;
+    EnvideoVicSurface in_surf, hw_surf;
+    uint32_t in_off[3] = { 0 }, hw_off[3] = { 0 };
+    ptrdiff_t pitch, chroma_pitch;
+    EnvideoMap *in_map;
+    EnvideoFence fence;
+    int format, nb_planes, swap_uv = 0, chroma_bytes, i, err;
+
+    if (!priv->vic_channel || ctx->sw_format != AV_PIX_FMT_NV12 || !desc ||
+        desc->nb_objects != 1 || desc->nb_layers != 1 || width <= 0 || height <= 0)
+        return AVERROR(ENOSYS);
+
+    layer = &desc->layers[0];
+    switch (layer->format) {
+    case ENVIDEO_FOURCC('N', 'V', '1', '2'): format = NVB0B6_T_Y8___U8V8_N420;    nb_planes = 2; break;
+    case ENVIDEO_FOURCC('N', 'V', '2', '1'): format = NVB0B6_T_Y8___V8U8_N420;    nb_planes = 2; break;
+    case ENVIDEO_FOURCC('Y', 'U', '1', '2'): format = NVB0B6_T_Y8___U8___V8_N420; nb_planes = 3; break;
+    case ENVIDEO_FOURCC('Y', 'V', '1', '2'): format = NVB0B6_T_Y8___U8___V8_N420; nb_planes = 3; swap_uv = 1; break;
+    default:
+        return AVERROR(ENOSYS);
+    }
+    if (layer->nb_planes != nb_planes ||
+        (desc->objects[0].format_modifier != ENVIDEO_DRM_MOD_LINEAR &&
+         desc->objects[0].format_modifier != ENVIDEO_DRM_MOD_INVALID))
+        return AVERROR(ENOSYS);
+
+    pitch        = layer->planes[0].pitch;
+    chroma_pitch = layer->planes[1].pitch;
+    /* What VIC reads of each chroma row: U/V pairs, or one plane's samples */
+    chroma_bytes = nb_planes == 2 ? FFALIGN(width, 2) : (width + 1) / 2;
+    if (pitch < width || pitch % align || chroma_pitch < chroma_bytes || chroma_pitch % align ||
+        (nb_planes == 3 && layer->planes[2].pitch != chroma_pitch))
+        return AVERROR(ENOSYS);
+    for (i = 0; i < nb_planes; ++i) {
+        size_t rows = i ? height / 2 : height;
+        size_t end  = layer->planes[i].offset + (size_t)layer->planes[i].pitch * (rows - 1) +
+                      (i ? chroma_bytes : width);
+        /* VIC takes surface addresses in units of 256 bytes */
+        if (layer->planes[i].object_index != 0 || layer->planes[i].offset % 256 ||
+            end > desc->objects[0].size)
+            return AVERROR(ENOSYS);
+    }
+
+    in_surf = (EnvideoVicSurface){
+        .tiled        = false,
+        .pitch        = pitch,
+        .rows         = height,
+        .format       = format,
+        .chroma_pitch = chroma_pitch,
+    };
+    in_off[0] = layer->planes[0].offset;
+    in_off[1] = layer->planes[swap_uv ? 2 : 1].offset;
+    if (nb_planes == 3)
+        in_off[2] = layer->planes[swap_uv ? 1 : 2].offset;
+
+    hw_surf = (EnvideoVicSurface){
+        .tiled = !evframe->is_pitch,
+        .pitch = dst->linesize[0],
+        .rows  = (dst->data[1] - dst->data[0]) / dst->linesize[0],
+    };
+    hw_off[1] = dst->data[1] - dst->data[0];
+    if (hw_surf.rows < height)
+        return AVERROR(ENOSYS);
+
+    ff_mutex_lock(&priv->staging_lock);
+
+    in_map = envideo_get_import(ctx, desc->objects[0].fd);
+    if (!in_map) {
+        err = AVERROR(ENOSYS);
+        goto end;
+    }
+
+    err = envideo_map_pin(evframe->map, priv->vic_channel);
+    if (err < 0) {
+        av_log(ctx, AV_LOG_ERROR, "Failed to pin the frame to VIC (%#x)\n", err);
+        err = AVERROR_EXTERNAL;
+        goto end;
+    }
+
+    /* After former operations on the destination frame, e.g. an encoder reading it */
+    err = envideo_vic_run(ctx, width, height, src->chroma_location, evframe->fence,
+                          in_map, in_off, &in_surf, evframe->map, hw_off, &hw_surf, &fence);
+    if (!err)
+        evframe->fence = fence;
+
+end:
+    ff_mutex_unlock(&priv->staging_lock);
+    return err;
+}
+
 static int envideo_transfer_data(AVHWFramesContext *ctx, AVFrame *dst, const AVFrame *src) {
     EnvideoDevicePriv       *priv = ctx->device_ctx->hwctx;
     AVEnvideoDeviceContext *hwctx = &priv->p;
@@ -1039,6 +1167,8 @@ static int envideo_transfer_data(AVHWFramesContext *ctx, AVFrame *dst, const AVF
 
     if (!dst->hw_frames_ctx && dst->format == AV_PIX_FMT_DRM_PRIME)
         return envideo_transfer_to_drm(ctx, dst, src);
+    if (!src->hw_frames_ctx && src->format == AV_PIX_FMT_DRM_PRIME)
+        return envideo_transfer_from_drm(ctx, dst, src);
 
     if (!priv->copy_channel) {
         if (priv->vic_channel && ctx->sw_format == AV_PIX_FMT_NV12)
