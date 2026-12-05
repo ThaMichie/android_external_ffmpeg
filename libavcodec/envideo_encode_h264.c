@@ -191,8 +191,8 @@ static void envideo_encode_h264_fill_setup(AVCodecContext *avctx, FFHWBaseEncode
     s->magic = NVENC_MAGIC_5_0;
 
     /* input: NV12 as the envideo frame lays it out (block-linear, or pitch-linear) */
-    s->input_cfg.frame_width_minus1  = avctx->width  - 1;
-    s->input_cfg.frame_height_minus1 = avctx->height - 1;
+    s->input_cfg.frame_width_minus1  = com->coded_width  - 1;   /* SPS crops to avctx size */
+    s->input_cfg.frame_height_minus1 = com->coded_height - 1;
     s->input_cfg.sfc_pitch           = in_pitch;
     s->input_cfg.sfc_pitch_chroma    = in_pitch;
     s->input_cfg.tiled_16x16         = 0;
@@ -361,15 +361,21 @@ static av_cold int envideo_encode_h264_init(AVCodecContext *avctx)
     EnvideoEncodeH264Context *ctx = avctx->priv_data;
     int err;
 
-    if (avctx->width % 16 || avctx->height % 16) {
-        /* cropping in the SPS comes with the size work (capability matrix) */
-        av_log(avctx, AV_LOG_ERROR, "Width and height must be multiples of 16 for now.\n");
-        return AVERROR(ENOSYS);
+    /*
+     * The engine codes whole macroblocks: other sizes are coded at the next multiple of 16
+     * and cropped in the SPS (1080 lines as 1088). Envideo surfaces are allocated with
+     * 32-line alignment, so the engine's reads of the padding rows stay inside the frame.
+     * 4:2:0 cropping works in pairs of pixels.
+     */
+    if (avctx->width % 2 || avctx->height % 2) {
+        av_log(avctx, AV_LOG_ERROR, "Width and height must be even.\n");
+        return AVERROR(EINVAL);
     }
-    ctx->mb_width  = avctx->width  / 16;
-    ctx->mb_height = avctx->height / 16;
+    ctx->mb_width  = (avctx->width  + 15) / 16;
+    ctx->mb_height = (avctx->height + 15) / 16;
 
-    err = ff_envideo_encode_init(avctx, &envideo_encode_type_h264, avctx->width, avctx->height,
+    err = ff_envideo_encode_init(avctx, &envideo_encode_type_h264,
+                                 16 * ctx->mb_width, 16 * ctx->mb_height,
                                  ctx->mb_width, ctx->mb_height);
     if (err < 0)
         return err;
