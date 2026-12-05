@@ -316,6 +316,8 @@ static const FFCodecDefault envideo_encode_h265_defaults[] = {
     { "b",  "0" },
     { "g",  "1" },   /* intra only until H.265 P pictures are measured */
     { "bf", "0" },
+    { "qmin", "-1" },   /* unset: the firmware RC gets 1..51 (FFmpeg's default 31 capped it) */
+    { "qmax", "-1" },
     { NULL },
 };
 

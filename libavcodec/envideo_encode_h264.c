@@ -374,6 +374,8 @@ static const FFCodecDefault envideo_encode_h264_defaults[] = {
     { "b",  "0" },
     { "g",  "30" },
     { "bf", "0" },
+    { "qmin", "-1" },   /* unset: the firmware RC gets 1..51 (FFmpeg's default 31 capped it) */
+    { "qmax", "-1" },
     { NULL },
 };
 
