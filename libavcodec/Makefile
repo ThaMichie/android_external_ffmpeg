@@ -436,7 +436,7 @@ OBJS-$(CONFIG_H264_CUVID_DECODER)      += cuviddec.o
 OBJS-$(CONFIG_H264_D3D12VA_ENCODER)    += d3d12va_encode_h264.o h264_levels.o \
                                           h2645data.o hw_base_encode_h264.o
 OBJS-$(CONFIG_H264_MEDIACODEC_DECODER) += mediacodecdec.o
-OBJS-$(CONFIG_H264_ENVIDEO_ENCODER)    += envideo_encode_h264.o hw_base_encode.o \
+OBJS-$(CONFIG_H264_ENVIDEO_ENCODER)    += envideo_encode.o envideo_encode_h264.o hw_base_encode.o \
                                           hw_base_encode_h264.o h264_levels.o h2645data.o
 OBJS-$(CONFIG_H264_MEDIACODEC_ENCODER) += mediacodecenc.o
 OBJS-$(CONFIG_H264_MF_ENCODER)         += mfenc.o mf_utils.o
@@ -478,7 +478,7 @@ OBJS-$(CONFIG_HEVC_QSV_DECODER)        += qsvdec.o
 OBJS-$(CONFIG_HEVC_QSV_ENCODER)        += qsvenc_hevc.o hevc/ps_enc.o
 OBJS-$(CONFIG_HEVC_RKMPP_DECODER)      += rkmppdec.o
 OBJS-$(CONFIG_HEVC_RKMPP_ENCODER)      += rkmppenc.o
-OBJS-$(CONFIG_HEVC_ENVIDEO_ENCODER)    += envideo_encode_h265.o hw_base_encode.o \
+OBJS-$(CONFIG_HEVC_ENVIDEO_ENCODER)    += envideo_encode.o envideo_encode_h265.o hw_base_encode.o \
                                           hw_base_encode_h265.o h265_profile_level.o h2645data.o
 OBJS-$(CONFIG_HEVC_VAAPI_ENCODER)      += vaapi_encode_h265.o h265_profile_level.o \
                                           h2645data.o hw_base_encode_h265.o
