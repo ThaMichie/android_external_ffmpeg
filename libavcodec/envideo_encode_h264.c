@@ -618,7 +618,8 @@ const FFCodec ff_h264_envideo_encoder = {
     FF_CODEC_RECEIVE_PACKET_CB(&envideo_encode_h264_receive_packet),
     .close          = &envideo_encode_h264_close,
     .p.priv_class   = &envideo_encode_h264_class,
-    .p.capabilities = AV_CODEC_CAP_DELAY | AV_CODEC_CAP_HARDWARE,
+    .p.capabilities = AV_CODEC_CAP_DELAY | AV_CODEC_CAP_HARDWARE |
+                      AV_CODEC_CAP_DR1 | AV_CODEC_CAP_ENCODER_REORDERED_OPAQUE,
     .caps_internal  = FF_CODEC_CAP_NOT_INIT_THREADSAFE | FF_CODEC_CAP_INIT_CLEANUP,
     .defaults       = envideo_encode_h264_defaults,
     CODEC_PIXFMTS(AV_PIX_FMT_ENVIDEO),
