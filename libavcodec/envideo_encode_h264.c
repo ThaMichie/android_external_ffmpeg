@@ -70,6 +70,8 @@
 #define NVENC_SET_OUT_COLOC_DATA        0x72c
 #define NVENC_SET_OUT_REF_PIC_LUMA      0x730
 #define NVENC_SET_IN_CUR_PIC            0x734
+#define NVENC_SET_IN_MEPRED             0x738
+#define NVENC_SET_OUT_MEPRED            0x73c
 #define NVENC_SET_IN_CUR_PIC_CHROMA_U   0x740
 
 /* Interface 5.0: the Tegra X1 firmware rejects other magics (status code 0x20) */
@@ -118,6 +120,12 @@ typedef struct EnvideoEncodeH264Context {
 
     /* shared by every picture of the stream */
     EnvideoMap *history, *rc_process, *rcdata, *coloc;
+    /*
+     * Motion-estimation predictors, written by one P picture and read by the next: without
+     * them a P picture stalls a few macroblocks in (runs s8-s12 on the Tegra X1).
+     */
+    EnvideoMap *mepred[2];
+    int mepred_cur;
 
     int mb_width, mb_height;
     int recon_pitch;
@@ -342,6 +350,9 @@ static int envideo_encode_h264_issue(AVCodecContext *avctx, FFHWBaseEncodePictur
         EnvideoEncodePicture *ref = pic->refs[0][0]->priv;
         REL(NVENC_SET_IN_REF_PIC_LUMA(0),   ref->recon, 0);
         REL(NVENC_SET_IN_REF_PIC0_CHROMA,   ref->recon, ctx->recon_luma_size);
+        REL(NVENC_SET_IN_MEPRED,  ctx->mepred[ctx->mepred_cur], 0);
+        REL(NVENC_SET_OUT_MEPRED, ctx->mepred[ctx->mepred_cur ^ 1], 0);
+        ctx->mepred_cur ^= 1;
     }
     REL(NVENC_SET_IN_CUR_PIC,          in_map, 0);
     REL(NVENC_SET_IN_CUR_PIC_CHROMA_U, in_map, chroma_off);
@@ -467,6 +478,8 @@ static av_cold int envideo_encode_h264_close(AVCodecContext *avctx)
     envideo_encode_free_map(&ctx->rc_process);
     envideo_encode_free_map(&ctx->rcdata);
     envideo_encode_free_map(&ctx->coloc);
+    envideo_encode_free_map(&ctx->mepred[0]);
+    envideo_encode_free_map(&ctx->mepred[1]);
     if (ctx->channel)
         envideo_channel_destroy(ctx->channel);
     ctx->channel = NULL;
@@ -527,7 +540,12 @@ static av_cold int envideo_encode_h264_init(AVCodecContext *avctx)
     ctx->rcdata     = envideo_encode_new_map(avctx, RC_BUF_SIZE);
     ctx->coloc      = envideo_encode_new_map(avctx, FFMAX((size_t)ctx->mb_width * ctx->mb_height * 64,
                                                           RC_BUF_SIZE));
-    if (!ctx->history || !ctx->rc_process || !ctx->rcdata || !ctx->coloc)
+    /* 4 bytes per macroblock of a row (rounded up to 4) for one row more than the picture */
+    for (int i = 0; i < 2; i++)
+        ctx->mepred[i] = envideo_encode_new_map(avctx, FFMAX((size_t)FFALIGN(ctx->mb_width, 4) *
+                                                             (ctx->mb_height + 1) * 4, 4096));
+    if (!ctx->history || !ctx->rc_process || !ctx->rcdata || !ctx->coloc ||
+        !ctx->mepred[0] || !ctx->mepred[1])
         return AVERROR(ENOMEM);
 
     /* P pictures with one reference, no B (the T210 NVENC has none) */
