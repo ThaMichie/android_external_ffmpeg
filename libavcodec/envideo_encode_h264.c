@@ -106,6 +106,14 @@ typedef struct EnvideoEncodeH264Context {
 
     /* options */
     int qp;
+    /*
+     * Firmware rate control, an option for measuring the engine's own rate control:
+     * mode 1-3 (0 = constant QP), per-row QP, the unit of R/Ravg (0 = bits per
+     * pixel, 1 = bits per macroblock, per picture), the expected bits per pixel at QP scale 1
+     * that seeds the complexity estimates, and the I/P size ratio.
+     */
+    int fw_rc, fw_rc_rows, fw_rc_unit, isize_ratio;
+    double init_bpp;
     int profile;
     int level;
 
@@ -183,6 +191,41 @@ fail:
     return err;
 }
 
+/*
+ * Firmware picture-level rate control (modes 1-3), field meanings from NVIDIA's public
+ * nvenc_drv.h; the units of R/Ravg are what rcsweep measures (fw_rc_unit).
+ */
+static void envideo_encode_h264_fill_rc(AVCodecContext *avctx, nvenc_h264_rc_s *rc)
+{
+    EnvideoEncodeH264Context *ctx = avctx->priv_data;
+    double fps   = avctx->framerate.num > 0 ? av_q2d(avctx->framerate) : 30.0;
+    double units = ctx->fw_rc_unit ? (double)ctx->mb_width * ctx->mb_height
+                                   : (double)avctx->width * avctx->height;
+    int64_t rate = avctx->bit_rate > 0 ? avctx->bit_rate : 2000000;
+    int64_t peak = avctx->rc_max_rate > rate ? avctx->rc_max_rate : rate;
+    int64_t buf  = avctx->rc_buffer_size > 0 ? avctx->rc_buffer_size : rate;
+    int qmin = avctx->qmin > 0 ? avctx->qmin : 1, qmax = avctx->qmax > 0 && avctx->qmax <= 51 ? avctx->qmax : 51;
+
+    rc->hrd_type = 1;                                 /* VCL */
+    for (int t = 0; t < 3; t++) {
+        rc->minQP[t] = qmin;
+        rc->maxQP[t] = qmax;
+        rc->rhopbi[t] = 1u << 8;                      /* 1.0, 23.8 */
+    }
+    rc->maxQPD = 51;
+    rc->baseQPD = 0;
+    rc->framerate = (uint32_t)lrint(fps);
+    rc->buffersize = rc->nal_cpb_size = rc->vcl_cpb_size = (uint32_t)FFMIN(buf, UINT32_MAX);
+    rc->nal_bitrate = rc->vcl_bitrate = (uint32_t)FFMIN(peak, UINT32_MAX);
+    rc->gop_length = avctx->gop_size > 0 ? avctx->gop_size : 0xffffffff;
+    rc->Np = (uint32_t)FFMIN(avctx->gop_size > 0 ? avctx->gop_size : 1 << 20, 1 << 20) << 4;   /* 27.4 */
+    rc->Ravg = (uint32_t)lrint(rate * 256.0 / (fps * units));
+    rc->R    = (uint32_t)lrint(peak * 256.0 / (fps * units));
+    rc->ab_alpha = ctx->qp;
+    rc->iSizeRatioX = ctx->isize_ratio;
+    rc->iSizeRatioY = 1;
+}
+
 static void envideo_encode_h264_fill_setup(AVCodecContext *avctx, FFHWBaseEncodePicture *pic,
                                            uint8_t *base, const AVEnvideoFrame *in, int in_pitch)
 {
@@ -236,10 +279,11 @@ static void envideo_encode_h264_fill_setup(AVCodecContext *avctx, FFHWBaseEncode
     s->pps_data.transform_8x8_mode_flag = pps->transform_8x8_mode_flag;
     s->pps_data.pic_order_present_flag = pps->bottom_field_pic_order_in_frame_present_flag;
 
-    /* constant QP (RC mode 0) for now; firmware RC modes 1-3 follow with measurements */
     s->rate_control.QP[0] = s->rate_control.QP[1] = s->rate_control.QP[2] = qp;
     s->rate_control.maxQP[0] = s->rate_control.maxQP[1] = s->rate_control.maxQP[2] = 51;
     s->rate_control.gop_length = 0xffffffff;
+    if (ctx->fw_rc)
+        envideo_encode_h264_fill_rc(avctx, &s->rate_control);
 
     pc->slice_control_offset = SETUP_OFF_SLICE;
     pc->me_control_offset    = SETUP_OFF_ME;
@@ -336,7 +380,7 @@ static int envideo_encode_h264_issue(AVCodecContext *avctx, FFHWBaseEncodePictur
         return AVERROR(EIO);
     VAL(NVENC_SET_APPLICATION_ID, NVENC_APP_ID_H264);
     VAL(NVENC_SET_CONTROL_PARAMS, NVENC_CTRL_CODEC_H264 | NVENC_CTRL_SUBFRAME_SLICE_FLUSH |
-                                  NVENC_CTRL_RC_MODE(0));
+                                  NVENC_CTRL_RC_MODE(ctx->fw_rc ? ctx->fw_rc | (ctx->fw_rc_rows ? 0x10 : 0) : 0));
     VAL(NVENC_SET_PICTURE_INDEX, (uint32_t)pic->encode_order);
     REL(NVENC_SET_IN_DRV_PIC_SETUP, job->input_map, 0);
     REL(NVENC_SET_IN_RCDATA,        ctx->rcdata, 0);
@@ -390,6 +434,9 @@ static int envideo_encode_h264_output(AVCodecContext *avctx, FFHWBaseEncodePictu
         return AVERROR_EXTERNAL;
     }
     bytes = stat->total_bit_count / 8;
+    av_log(avctx, AV_LOG_VERBOSE, "pic %"PRId64" type %s bits %u avgQP %d intra %u\n",
+           pic->encode_order, ff_hw_base_encode_get_pictype_name(pic->type),
+           stat->total_bit_count, stat->avgQP, stat->intra_mb_count);
     if (!bytes || bytes > ctx->bitstream_size)
         return AVERROR_EXTERNAL;
 
@@ -552,6 +599,22 @@ static av_cold int envideo_encode_h264_init(AVCodecContext *avctx)
         !ctx->mepred[0] || !ctx->mepred[1])
         return AVERROR(ENOMEM);
 
+    /*
+     * Persistent RC state (method 0x724), as NVIDIA's public header says to start a stream:
+     * zero, VBR fullness 0, complexities 16 x the expected bits per pixel at QP scale 1.
+     */
+    if (ctx->fw_rc) {
+        nvenc_persistent_state_s *ps = envideo_map_get_cpu_addr(ctx->rc_process);
+        int32_t w = (int32_t)(ctx->init_bpp * 16);
+        memset(ps, 0, sizeof(*ps));
+        ps->Bavg = 0;
+        for (int i = 0; i < 3; i++) {
+            ps->Wpbi[i] = w;
+            for (int t = 0; t < 3; t++)
+                ps->Whist[i][t] = w;
+        }
+    }
+
     /* P pictures with one reference, no B (the T210 NVENC has none) */
     err = ff_hw_base_init_gop_structure(base, avctx, 1, 0, 0, 0);
     if (err < 0)
@@ -586,6 +649,12 @@ static const AVOption envideo_encode_h264_options[] = {
     { "async_depth", "Pictures in flight on the engine",
       OFFSET(base.async_depth), AV_OPT_TYPE_INT, { .i64 = 2 }, 1, MAX_ASYNC_DEPTH, FLAGS },
     { "qp", "Constant QP (I and P)", OFFSET(qp), AV_OPT_TYPE_INT, { .i64 = 26 }, 0, 51, FLAGS },
+    /* firmware rate control, for measurement only (not a supported mode yet) */
+    { "fw_rc", "Firmware RC mode (0 constant QP, 1-3 picture-level)", OFFSET(fw_rc), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 3, FLAGS },
+    { "fw_rc_rows", "Firmware per-row QP (RC bit 0x10)", OFFSET(fw_rc_rows), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, FLAGS },
+    { "fw_rc_unit", "Unit of R/Ravg: 0 bits per pixel, 1 bits per macroblock", OFFSET(fw_rc_unit), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 1, FLAGS },
+    { "isize_ratio", "Firmware RC I/P picture size ratio", OFFSET(isize_ratio), AV_OPT_TYPE_INT, { .i64 = 3 }, 1, 16, FLAGS },
+    { "init_bpp", "Expected bits per pixel at QP scale 1 (seeds the RC state)", OFFSET(init_bpp), AV_OPT_TYPE_DOUBLE, { .dbl = 1.0 }, 0.01, 16, FLAGS },
     { NULL },
 };
 
