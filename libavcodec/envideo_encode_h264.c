@@ -74,6 +74,7 @@ typedef struct EnvideoEncodeH264Context {
     int fw_rc, fw_rc_rows, fw_rc_unit, isize_ratio;
     double init_bpp;
     int rc;                          /* -1 auto, else RC_* */
+    int me_speed;                    /* measurement: lighter motion search, 0 (full) .. 4 */
 
     /*
      * Driver rate control, in place of the firmware's own: the
@@ -159,7 +160,7 @@ static void envideo_encode_h264_fill_rc(AVCodecContext *avctx, nvenc_h264_rc_s *
  * refinement of the search candidates; MV cost in both pipes; a 110-macroblock search
  * cache. With an all-zero block the engine codes every macroblock intra.
  */
-static void envideo_encode_h264_fill_me(nvenc_h264_me_control_s *me)
+static void envideo_encode_h264_fill_me(nvenc_h264_me_control_s *me, int speed)
 {
     static const struct { uint32_t m0, m1; uint8_t h, v; } shapes[6] = {
         { 0x1C080000, 0x00000008, 0, 1 }, { 0x1C080000, 0x00000008, 0, 1 },
@@ -169,8 +170,10 @@ static void envideo_encode_h264_fill_me(nvenc_h264_me_control_s *me)
     nvenc_h264_me_stamp_s *sh[6] = { &me->shape0, &me->shape1, &me->shape2,
                                      &me->shape3, &me->shape4, &me->shape5 };
 
-    me->predsrc.self_temporal_enable  = me->predsrc.self_temporal_search = 1;
-    me->predsrc.self_temporal_stamp_l0 = me->predsrc.self_temporal_stamp_l1 = 1;
+    if (speed < 3) {                 /* me_speed 3+: no temporal hints */
+        me->predsrc.self_temporal_enable  = me->predsrc.self_temporal_search = 1;
+        me->predsrc.self_temporal_stamp_l0 = me->predsrc.self_temporal_stamp_l1 = 1;
+    }
     me->predsrc.self_spatial_enable   = me->predsrc.self_spatial_search  = 1;
     me->predsrc.self_spatial_stamp_l0 = me->predsrc.self_spatial_stamp_l1 = 3;
     me->predsrc.const_mv_enable       = me->predsrc.const_mv_search      = 1;
@@ -186,10 +189,10 @@ static void envideo_encode_h264_fill_me(nvenc_h264_me_control_s *me)
     me->limit_mv.right_mvx_int = 127;
     me->limit_mv.top_mvy_int  = -128;
     me->limit_mv.bottom_mvy_int = 127;
-    me->refinement_mode         = 1;
-    me->refine_on_search_enable = 1;
+    me->refinement_mode         = speed < 2;      /* me_speed 2+: half-pel refinement */
+    me->refine_on_search_enable = speed < 1;      /* me_speed 1+: no refinement on search */
     me->fps_mvcost = me->sps_mvcost = me->sps_cost_func = 1;
-    me->mbc_mb_size = 110;
+    me->mbc_mb_size = speed < 4 ? 110 : 54;       /* me_speed 4: half the search cache */
 }
 
 static double rc_qstep(int qp)
@@ -404,7 +407,7 @@ static void envideo_encode_h264_fill_setup(AVCodecContext *avctx, FFHWBaseEncode
         md->l0_part_8x16_enable  = md->l0_part_8x8_enable  = 1;
         md->pskip_enable  = 1;
         md->mv_cost_enable = 1;
-        envideo_encode_h264_fill_me(me);
+        envideo_encode_h264_fill_me(me, ctx->me_speed);
     }
 }
 
@@ -582,6 +585,7 @@ static const AVOption envideo_encode_h264_options[] = {
       OFFSET(common.base.async_depth), AV_OPT_TYPE_INT, { .i64 = 2 }, 1, MAX_ASYNC_DEPTH, FLAGS },
     { "qp", "Constant QP (I and P)", OFFSET(qp), AV_OPT_TYPE_INT, { .i64 = 26 }, 0, 51, FLAGS },
     /* firmware rate control, for measurement only (not a supported mode yet) */
+    { "me_speed", "Measurement: lighter motion search for speed, 0 (full) to 4", OFFSET(me_speed), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 4, FLAGS },
     { "rc", "Rate control (default: from the bitrate settings)", OFFSET(rc), AV_OPT_TYPE_INT, { .i64 = -1 }, -1, RC_CBR_FD, FLAGS, .unit = "rc" },
         { "auto",   NULL, 0, AV_OPT_TYPE_CONST, { .i64 = -1 },        0, 0, FLAGS, .unit = "rc" },
         { "cqp",    NULL, 0, AV_OPT_TYPE_CONST, { .i64 = RC_CQP },    0, 0, FLAGS, .unit = "rc" },
