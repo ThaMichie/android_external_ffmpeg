@@ -4409,6 +4409,7 @@ than zero, then for P frames the value set by max_frame_size is ignored.
 dia size for the iterative motion estimation
 @end table
 
+@anchor{h264_envideo}
 @section h264_envideo
 
 H.264 encoder for the NVENC engine of the NVIDIA Tegra X1 (Tegra210), through the
@@ -4430,6 +4431,30 @@ Distance in I-frames between IDR pictures (default 0: every I-frame is an IDR).
 
 @item async_depth
 Number of pictures in flight on the engine (default 2).
+@end table
+
+@section hevc_envideo
+
+H.265 encoder for the NVENC engine of the NVIDIA Tegra X1 (Tegra210), through the
+envideo library on mainline Linux (host1x / tegra-drm). Input as for @ref{h264_envideo}:
+envideo hardware frames in NV12. It writes Main profile with CTB 32 and no SAO, temporal
+motion-vector prediction, PCM, long-term references, tiles or weighted prediction.
+
+@subsection Options
+
+@table @option
+@item qp
+Constant quantiser (0-51, default 28).
+
+@item idr_interval
+Distance in I-frames between IDR pictures (default 0).
+
+@item async_depth
+Number of pictures in flight on the engine (default 2).
+
+@item subframe
+Output mode of the engine (control parameters bits 17-18): 0 whole picture, 1 flush after
+each slice (default), 3 slice offsets and flush.
 @end table
 
 @section VAAPI encoders
