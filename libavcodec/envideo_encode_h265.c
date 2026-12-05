@@ -30,6 +30,7 @@
 
 #include <envideo/classes/nvenc_drv.h>
 
+#include "libavutil/intreadwrite.h"
 #include "libavutil/opt.h"
 
 #include "cbs.h"
@@ -42,11 +43,14 @@
 
 #define NVENC_APP_ID_H265               3
 
-/* control blocks after the 1024-byte picture set-up */
+/*
+ * Control blocks after the 1024-byte picture set-up, each 256-byte aligned as NVIDIA lays
+ * them out: with ours packed (MD at 0x540) the H.265 core never started (runs s20-s21).
+ */
 #define SETUP_OFF_SLICE  1024
-#define SETUP_OFF_ME     (SETUP_OFF_SLICE + 128)
-#define SETUP_OFF_MD     (SETUP_OFF_ME + 192)
-#define SETUP_OFF_Q      (SETUP_OFF_MD + 128)
+#define SETUP_OFF_MD     1280
+#define SETUP_OFF_Q      1536
+#define SETUP_OFF_ME     1792
 
 typedef struct EnvideoEncodeH265Picture {
     int poc;
@@ -100,6 +104,8 @@ static void envideo_encode_h265_fill_setup(AVCodecContext *avctx, FFHWBaseEncode
     nvenc_h265_drv_pic_setup_s *s  = (void *)base;
     nvenc_h265_slice_control_s *sl = (void *)(base + SETUP_OFF_SLICE);
     nvenc_h265_md_control_s    *md = (void *)(base + SETUP_OFF_MD);
+    uint8_t                    *me = base + SETUP_OFF_ME;
+    nvenc_h264_me_limit_mv_s  *lim = (void *)(me + 20);
     nvenc_h265_pic_control_s   *pc = &s->pic_control;
     int is_p = pic->type == FF_HW_PICTURE_TYPE_P;
     int ctbs = ctx->ctb_width * ctx->ctb_height;
@@ -162,12 +168,18 @@ static void envideo_encode_h265_fill_setup(AVCodecContext *avctx, FFHWBaseEncode
     pc->me_control_offset    = SETUP_OFF_ME;
     pc->md_control_offset    = SETUP_OFF_MD;
     pc->q_control_offset     = SETUP_OFF_Q;
+    pc->codec                = 5;     /* NVIDIA's value; with 0 the core stopped after 2 CTUs (s20) */
     pc->hist_buf_size        = com->history_size;
     pc->bitstream_buf_size   = com->bitstream_size;
     pc->pic_type             = pic->type == FF_HW_PICTURE_TYPE_IDR ? 3 :
                                pic->type == FF_HW_PICTURE_TYPE_I   ? 2 : 0;
     pc->ref_pic_flag         = pic->is_reference;
-    pc->slice_mode           = 1;
+    /*
+     * One slice of all CTUs in slice mode 0: the back end takes the slice length from it (in
+     * mode 1 from max_slice_size), and without one it never signals the end of the slice and
+     * the firmware waits forever (run s22)
+     */
+    pc->slice_mode           = 0;
     pc->e4byteStartCode      = 1;
     pc->pic_output_flag      = 1;
     pc->pic_order_cnt_lsb    = priv->poc & ((1 << (sps->log2_max_pic_order_cnt_lsb_minus4 + 4)) - 1);
@@ -195,20 +207,46 @@ static void envideo_encode_h265_fill_setup(AVCodecContext *avctx, FFHWBaseEncode
     sl->force_intra  = !is_p;
     sl->slice_loop_filter_across_slices_enabled_flag = pps->pps_loop_filter_across_slices_enabled_flag;
 
-    /* mode decision: intra everywhere; inter partitions and skip for P */
+    /*
+     * Mode decision as NVIDIA sets it: all intra directions, 8x8 to 32x32 intra and
+     * transforms (no 4x4), intra search mode 7, MV cost; inter partitions and skip for P
+     */
     md->h265_intra_luma4x4_mode_enable = md->h265_intra_luma8x8_mode_enable = 0xffffffff;
     md->h265_intra_luma16x16_mode_enable = md->h265_intra_luma32x32_mode_enable = 0xffffffff;
     md->h265_intra_luma_mode_enable_leftbits = 0x3fffffff;
-    md->intra_mode_4x4_enable = md->intra_mode_8x8_enable = 1;
-    md->intra_mode_16x16_enable = md->intra_mode_32x32_enable = 1;
+    md->intra_mode_8x8_enable = md->intra_mode_16x16_enable = md->intra_mode_32x32_enable = 1;
     md->h265_intra_chroma_mode_enable = 0x1f;
-    md->tusize_4x4_enable = md->tusize_8x8_enable = 1;
-    md->tusize_16x16_enable = md->tusize_32x32_enable = 1;
-    if (is_p) {
-        md->cu16x16_part_2Nx2N_enable = md->cu32x32_part_2Nx2N_enable = 1;
+    md->tusize_8x8_enable = md->tusize_16x16_enable = md->tusize_32x32_enable = 1;
+    md->ip_search_mode = 7;
+    md->mv_cost_enable = 1;
+    md->cu16x16_part_2Nx2N_enable = md->cu16x16_part_2NxN_enable = 1;
+    md->cu16x16_part_Nx2N_enable  = md->cu16x16_part_NxN_enable  = 1;
+    md->cu32x32_part_2Nx2N_enable = md->cu32x32_part_2NxN_enable = 1;
+    md->cu32x32_part_Nx2N_enable  = 1;
+    if (is_p)
         md->pskip_enable = 1;
-        md->mv_cost_enable = 1;
-    }
+
+    /*
+     * Motion search, on every picture (the H.265 code runs it on I pictures too; with the
+     * block all zero the core never started, s20). This firmware reads the H.265 block in
+     * its own layout, not the H.264 one of the public header: words set by offset, the vector
+     * limits at +20 (in the H.264 limit layout), +-1024 x +-256 pixels.
+     */
+    AV_WL32(me + 16, 0x00074002);
+    me[28] = 0x80;
+    me[29] = 0x02;
+    me[39] = 0xa9;
+    AV_WL32(me + 56, 0x3c3c0089);
+    AV_WL32(me + 60, 0x89003c3c);
+    me[64] = 0x03;
+    AV_WL32(me + 104, 0x1c080800);
+    AV_WL32(me + 108, 0x00000808);
+    AV_WL32(me + 156, 110);          /* search cache, CTBs */
+    lim->mv_limit_enable = 1;
+    lim->left_mvx_int = -1024;
+    lim->right_mvx_int = 1023;
+    lim->top_mvy_int  = -256;
+    lim->bottom_mvy_int = 255;
 }
 
 static int envideo_encode_h265_init_picture(AVCodecContext *avctx, FFHWBaseEncodePicture *pic)
@@ -225,7 +263,8 @@ static int envideo_encode_h265_init_picture(AVCodecContext *avctx, FFHWBaseEncod
 static uint32_t envideo_encode_h265_control_params(AVCodecContext *avctx, FFHWBaseEncodePicture *pic)
 {
     EnvideoEncodeH265Context *ctx = avctx->priv_data;
-    return NVENC_CTRL_SUBFRAME(ctx->subframe);
+    /* codec 3 and FORCE_OUT_PIC as NVIDIA sends them: without, the core stops after 2 CTUs */
+    return 3 | NVENC_CTRL_FORCE_OUT_PIC | NVENC_CTRL_SUBFRAME(ctx->subframe);
 }
 
 static const FFEnvideoEncodeType envideo_encode_type_h265 = {
@@ -252,13 +291,15 @@ static av_cold int envideo_encode_h265_init(AVCodecContext *avctx)
     EnvideoEncodeH265Context *ctx = avctx->priv_data;
     FFHWBaseEncodeContext   *base = &ctx->common.base;
     FFHWBaseEncodeH265Opts opts = { 0 };
-    int coded_w = FFALIGN(avctx->width, 16), coded_h = FFALIGN(avctx->height, 16);
+    int coded_w = FFALIGN(avctx->width, 32), coded_h = FFALIGN(avctx->height, 32);
     H265RawSPS *sps;
     int err;
 
     /*
-     * CTB 32 (CU 8..32, TU 4..32 as hw_base_encode_h265 writes them); the engine codes whole
-     * 16-row units, so the coded size is 16-aligned with a conformance window
+     * CTB 32 (CU 8..32, TU 4..32 as hw_base_encode_h265 writes them). The coded size is a
+     * whole number of CTBs, cropped by the SPS conformance window: with a half-height last
+     * CTB row the core stopped there (run s20). Envideo surfaces are allocated 32-line
+     * aligned, so the engine's reads of the padding stay inside the frame.
      */
     ctx->ctb_size   = 32;
     ctx->ctb_width  = (coded_w + ctx->ctb_size - 1) / ctx->ctb_size;
@@ -271,6 +312,17 @@ static av_cold int envideo_encode_h265_init(AVCodecContext *avctx)
     base->surface_width     = coded_w;
     base->surface_height    = coded_h;
     base->slice_block_width = base->slice_block_height = ctx->ctb_size;
+
+    /*
+     * The engine codes 8-bit 4:2:0 only (no 10-bit surface path): Main. The parameter-set
+     * helper takes the profile from the context, so it must be set before it runs.
+     */
+    if (avctx->profile == AV_PROFILE_UNKNOWN)
+        avctx->profile = AV_PROFILE_HEVC_MAIN;
+    if (avctx->profile != AV_PROFILE_HEVC_MAIN) {
+        av_log(avctx, AV_LOG_ERROR, "Only the Main profile is supported.\n");
+        return AVERROR(ENOSYS);
+    }
 
     err = ff_cbs_init(&ctx->cbc, AV_CODEC_ID_HEVC, avctx);
     if (err < 0)
@@ -295,6 +347,12 @@ static av_cold int envideo_encode_h265_init(AVCodecContext *avctx)
     ctx->units.raw_pps.entropy_coding_sync_enabled_flag = 0;
     ctx->units.raw_pps.lists_modification_present_flag  = 0;
     ctx->units.raw_pps.num_extra_slice_header_bits      = 0;
+    /*
+     * The engine writes the slice QP as a delta from 26 whatever pps_data says, so the PPS
+     * must start at 26 (as NVIDIA's does); with ours at the QP the picture decoded wrong
+     * from its first CTU (run s26)
+     */
+    ctx->units.raw_pps.init_qp_minus26 = 0;
     return ff_envideo_encode_write_extradata(avctx, 512);
 }
 
