@@ -308,6 +308,26 @@ static void envideo_encode_h264_write_filler(uint8_t *dst, size_t n)
     dst[n - 1] = 0x80;
 }
 
+/*
+ * frame_num and idr_pic_id, at issue time: hw_base_encode decides a picture's type after
+ * creating it, so numbering at creation saw every picture as an IDR and wrote frame_num 0 into
+ * every P slice (run s34). Pictures are issued in coding order.
+ */
+static void envideo_encode_h264_number_picture(AVCodecContext *avctx, FFHWBaseEncodePicture *pic)
+{
+    EnvideoEncodeH264Context *ctx = avctx->priv_data;
+    EnvideoEncodeH264Picture *hp  = ff_envideo_encode_codec_priv(pic);
+
+    if (pic->type == FF_HW_PICTURE_TYPE_IDR) {
+        ctx->frame_num = 0;
+        hp->idr_pic_id = ctx->idr_pic_id++ & 0xffff;
+    }
+    hp->frame_num = ctx->frame_num;
+    if (pic->is_reference)
+        ctx->frame_num = (ctx->frame_num + 1) &
+                         ((1 << (ctx->units.raw_sps.log2_max_frame_num_minus4 + 4)) - 1);
+}
+
 static void envideo_encode_h264_fill_setup(AVCodecContext *avctx, FFHWBaseEncodePicture *pic,
                                            uint8_t *base, const AVEnvideoFrame *in, int in_pitch)
 {
@@ -322,7 +342,10 @@ static void envideo_encode_h264_fill_setup(AVCodecContext *avctx, FFHWBaseEncode
     nvenc_h264_md_control_s    *md = (void *)(base + SETUP_OFF_MD);
     nvenc_h264_pic_control_s   *pc = &s->pic_control;
     int is_p = pic->type == FF_HW_PICTURE_TYPE_P;
-    int qp   = envideo_encode_h264_choose_qp(avctx, pic);
+    int qp;
+
+    envideo_encode_h264_number_picture(avctx, pic);
+    qp = envideo_encode_h264_choose_qp(avctx, pic);
 
     memset(base, 0, FF_ENVIDEO_ENC_SETUP_SIZE);
     s->magic = NVENC_MAGIC_5_0;
@@ -411,22 +434,6 @@ static void envideo_encode_h264_fill_setup(AVCodecContext *avctx, FFHWBaseEncode
     }
 }
 
-static int envideo_encode_h264_init_picture(AVCodecContext *avctx, FFHWBaseEncodePicture *pic)
-{
-    EnvideoEncodeH264Context *ctx = avctx->priv_data;
-    EnvideoEncodeH264Picture *hp  = ff_envideo_encode_codec_priv(pic);
-
-    if (pic->type == FF_HW_PICTURE_TYPE_IDR) {
-        ctx->frame_num = 0;
-        hp->idr_pic_id = ctx->idr_pic_id++ & 0xffff;
-    }
-    hp->frame_num = ctx->frame_num;
-    if (pic->is_reference)
-        ctx->frame_num = (ctx->frame_num + 1) &
-                         ((1 << (ctx->units.raw_sps.log2_max_frame_num_minus4 + 4)) - 1);
-    return 0;
-}
-
 static uint32_t envideo_encode_h264_control_params(AVCodecContext *avctx, FFHWBaseEncodePicture *pic)
 {
     EnvideoEncodeH264Context *ctx = avctx->priv_data;
@@ -442,7 +449,6 @@ static uint32_t envideo_encode_h264_control_params(AVCodecContext *avctx, FFHWBa
 static const FFEnvideoEncodeType envideo_encode_type_h264 = {
     .app_id            = NVENC_APP_ID_H264,
     .picture_priv_size = sizeof(EnvideoEncodeH264Picture),
-    .init_picture      = &envideo_encode_h264_init_picture,
     .fill_setup        = &envideo_encode_h264_fill_setup,
     .control_params    = &envideo_encode_h264_control_params,
     .write_headers     = &envideo_encode_h264_write_headers,
