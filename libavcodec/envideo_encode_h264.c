@@ -379,6 +379,11 @@ static int envideo_encode_h264_output(AVCodecContext *avctx, FFHWBaseEncodePictu
         av_log(avctx, AV_LOG_ERROR, "Picture %"PRId64" did not complete.\n", pic->encode_order);
         return AVERROR(EIO);
     }
+    /*
+     * The engine is done with the picture: hw_base_encode may now free it (and, at the end
+     * of the stream, stop waiting for it), as the VAAPI and D3D12VA backends do after their wait.
+     */
+    pic->encode_complete = 1;
     if (stat->error_status != 2 || stat->ucode_error_status) {
         av_log(avctx, AV_LOG_ERROR, "Picture %"PRId64": firmware status %u, code 0x%x.\n",
                pic->encode_order, stat->error_status, stat->ucode_error_status);
