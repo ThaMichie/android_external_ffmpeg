@@ -70,9 +70,18 @@ static int envideo_encode_init_picture(AVCodecContext *avctx, FFHWBaseEncodePict
     priv->job_ref = av_envideo_job_pool_get(&ctx->pool, &new_buffer);
     if (!priv->job_ref)
         return AVERROR(ENOMEM);
-    priv->status    = ff_envideo_encode_new_map(ctx, STATUS_SIZE);
-    priv->bitstream = ff_envideo_encode_new_map(ctx, ctx->bitstream_size);
-    priv->recon     = ff_envideo_encode_new_map(ctx, ctx->recon_size);
+    if (ctx->nb_spare) {
+        ctx->nb_spare--;
+        priv->status    = ctx->spare[ctx->nb_spare].status;
+        priv->bitstream = ctx->spare[ctx->nb_spare].bitstream;
+        priv->recon     = ctx->spare[ctx->nb_spare].recon;
+        /* the status is read only after the job's fence, but start it clean */
+        memset(envideo_map_get_cpu_addr(priv->status), 0, STATUS_SIZE);
+    } else {
+        priv->status    = ff_envideo_encode_new_map(ctx, STATUS_SIZE);
+        priv->bitstream = ff_envideo_encode_new_map(ctx, ctx->bitstream_size);
+        priv->recon     = ff_envideo_encode_new_map(ctx, ctx->recon_size);
+    }
     if (!priv->status || !priv->bitstream || !priv->recon)
         return AVERROR(ENOMEM);
     return ctx->codec->init_picture ? ctx->codec->init_picture(avctx, pic) : 0;
@@ -207,6 +216,14 @@ static int envideo_encode_free_picture(AVCodecContext *avctx, FFHWBaseEncodePict
     if (ctx->codec->free_picture)
         ctx->codec->free_picture(avctx, pic);
     av_buffer_unref(&priv->job_ref);
+    if (priv->status && priv->bitstream && priv->recon &&
+        ctx->nb_spare < FF_ARRAY_ELEMS(ctx->spare)) {
+        ctx->spare[ctx->nb_spare].status    = priv->status;
+        ctx->spare[ctx->nb_spare].bitstream = priv->bitstream;
+        ctx->spare[ctx->nb_spare].recon     = priv->recon;
+        ctx->nb_spare++;
+        priv->status = priv->bitstream = priv->recon = NULL;
+    }
     ff_envideo_encode_free_map(&priv->status);
     ff_envideo_encode_free_map(&priv->bitstream);
     ff_envideo_encode_free_map(&priv->recon);
@@ -310,6 +327,12 @@ int ff_envideo_encode_close(AVCodecContext *avctx)
     FFEnvideoEncodeContext *ctx = avctx->priv_data;
 
     ff_hw_base_encode_close(&ctx->base);
+    while (ctx->nb_spare > 0) {
+        ctx->nb_spare--;
+        ff_envideo_encode_free_map(&ctx->spare[ctx->nb_spare].status);
+        ff_envideo_encode_free_map(&ctx->spare[ctx->nb_spare].bitstream);
+        ff_envideo_encode_free_map(&ctx->spare[ctx->nb_spare].recon);
+    }
     if (ctx->pool_ready)
         av_envideo_job_pool_uninit(&ctx->pool);
     ctx->pool_ready = 0;

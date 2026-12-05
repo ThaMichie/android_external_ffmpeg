@@ -124,6 +124,14 @@ typedef struct FFEnvideoEncodeContext {
     int    coded_width, coded_height;  /* 16-aligned */
     int    recon_pitch;
     size_t recon_luma_size, recon_size, bitstream_size, history_size;
+
+    /*
+     * Status, bitstream and reconstruction buffers of finished pictures, kept for the next
+     * ones: creating and clearing them per picture cost more kernel time than the encode
+     * (run s25: 1080p limited to 30 fps)
+     */
+    struct { EnvideoMap *status, *bitstream, *recon; } spare[16];
+    int nb_spare;
 } FFEnvideoEncodeContext;
 
 static inline void *ff_envideo_encode_codec_priv(FFHWBaseEncodePicture *pic)
