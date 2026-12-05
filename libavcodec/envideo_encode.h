@@ -23,6 +23,7 @@
 
 #include <stdint.h>
 #include <envideo/envideo.h>
+#include <envideo/classes/nvenc_drv.h>
 
 #include "libavutil/hwcontext_envideo.h"
 
@@ -93,6 +94,15 @@ typedef struct FFEnvideoEncodeType {
     int (*output)(AVCodecContext *avctx, FFHWBaseEncodePicture *pic, AVPacket *pkt);
     /* release the codec's per-picture data; may be NULL */
     void (*free_picture)(AVCodecContext *avctx, FFHWBaseEncodePicture *pic);
+    /*
+     * a picture completed with this status (common layout), before its packet is built: the
+     * codec's rate control learns from it. Returns how many filler bytes to append to the
+     * packet (written by write_filler), or a negative error. May be NULL.
+     */
+    int (*picture_done)(AVCodecContext *avctx, FFHWBaseEncodePicture *pic,
+                        const nvenc_pic_stat_s *stat);
+    /* write n (at least 6) bytes of filler data for picture_done */
+    void (*write_filler)(uint8_t *dst, size_t n);
 } FFEnvideoEncodeType;
 
 typedef struct FFEnvideoEncodeContext {

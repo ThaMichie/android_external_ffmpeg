@@ -149,7 +149,7 @@ static int envideo_encode_output(AVCodecContext *avctx, FFHWBaseEncodePicture *p
     const nvenc_pic_stat_s *stat = envideo_map_get_cpu_addr(priv->status);
     uint8_t headers[512];
     size_t hlen = 0, bytes;
-    int err;
+    int err, filler = 0;
 
     if (envideo_fence_wait(ctx->device, priv->fence, 2000000) < 0) {
         av_log(avctx, AV_LOG_ERROR, "Picture %"PRId64" did not complete.\n", pic->encode_order);
@@ -174,6 +174,11 @@ static int envideo_encode_output(AVCodecContext *avctx, FFHWBaseEncodePicture *p
            stat->total_bit_count, stat->avgQP, stat->intra_mb_count);
     if (!bytes || bytes > ctx->bitstream_size)
         return AVERROR_EXTERNAL;
+    if (ctx->codec->picture_done) {
+        filler = ctx->codec->picture_done(avctx, pic, stat);
+        if (filler < 0)
+            return filler;
+    }
 
     /* parameter sets before every IDR unless the caller takes them as extradata */
     if (pic->type == FF_HW_PICTURE_TYPE_IDR && ctx->codec->write_headers &&
@@ -183,11 +188,13 @@ static int envideo_encode_output(AVCodecContext *avctx, FFHWBaseEncodePicture *p
         if (err < 0)
             return err;
     }
-    err = ff_get_encode_buffer(avctx, pkt, hlen + bytes, 0);
+    err = ff_get_encode_buffer(avctx, pkt, hlen + bytes + filler, 0);
     if (err < 0)
         return err;
     memcpy(pkt->data, headers, hlen);
     memcpy(pkt->data + hlen, envideo_map_get_cpu_addr(priv->bitstream), bytes);
+    if (filler)
+        ctx->codec->write_filler(pkt->data + hlen + bytes, filler);
     return ff_hw_base_encode_set_output_property(&ctx->base, avctx, pic, pkt, 0);
 }
 
