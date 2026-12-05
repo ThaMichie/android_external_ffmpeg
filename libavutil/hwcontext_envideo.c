@@ -736,14 +736,19 @@ static int envideo_vic_run(AVHWFramesContext *ctx, int width, int height,
              DRF_NUM(B0B6_VIDEO_COMPOSITOR, _SET_CONTROL_PARAMS, _CONFIG_STRUCT_SIZE, sizeof(VicConfigStruct) >> 4)));
     VIC_PUSH(envideo_cmdbuf_push_reloc(cmdbuf, NVB0B6_VIDEO_COMPOSITOR_SET_CONFIG_STRUCT_OFFSET,
                                        job->input_map, VIC_SETUP_OFF, EnvideoRelocType_Default, 8));
-    /* Luma, chroma (U), and V for three-plane layouts */
+    /*
+     * Luma, chroma (U), and V for three-plane layouts. In Y8___U8___V8_N420 VIC takes
+     * the plane at the CHROMA_U_OFFSET method as V and the one at CHROMA_V_OFFSET as U
+     * (measured on T210: every U/V pair came back swapped), so three-plane surfaces get
+     * the U and V offsets the other way round. Semi-planar layouts use CHROMA_U_OFFSET only.
+     */
     for (i = 0; i < (envideo_vic_is_planar(in_surf) ? 3 : 2); ++i)
         VIC_PUSH(envideo_cmdbuf_push_reloc(cmdbuf, NVB0B6_VIDEO_COMPOSITOR_SET_SURFACE0_LUMA_OFFSET(0) + i * sizeof(uint32_t),
-                                           in_map, in_off[i],
+                                           in_map, in_off[envideo_vic_is_planar(in_surf) && i ? 3 - i : i],
                                            in_surf->tiled ? EnvideoRelocType_Tiled : EnvideoRelocType_Pitch, 8));
     for (i = 0; i < (envideo_vic_is_planar(out_surf) ? 3 : 2); ++i)
         VIC_PUSH(envideo_cmdbuf_push_reloc(cmdbuf, NVB0B6_VIDEO_COMPOSITOR_SET_OUTPUT_SURFACE_LUMA_OFFSET + i * sizeof(uint32_t),
-                                           out_map, out_off[i],
+                                           out_map, out_off[envideo_vic_is_planar(out_surf) && i ? 3 - i : i],
                                            out_surf->tiled ? EnvideoRelocType_Tiled : EnvideoRelocType_Pitch, 8));
     VIC_PUSH(envideo_cmdbuf_push_value(cmdbuf, NVB0B6_VIDEO_COMPOSITOR_EXECUTE,
              DRF_DEF(B0B6_VIDEO_COMPOSITOR, _EXECUTE, _AWAKEN, _ENABLE)));
