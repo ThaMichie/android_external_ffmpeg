@@ -369,9 +369,8 @@ static int envideo_encode_h264_output(AVCodecContext *avctx, FFHWBaseEncodePictu
 {
     EnvideoEncodeH264Context *ctx = avctx->priv_data;
     EnvideoEncodePicture    *priv = pic->priv;
-    const uint8_t *st = envideo_map_get_cpu_addr(priv->status);
-    /* interface 5.0: one word before nvenc_pic_stat_s (run s7) */
-    const nvenc_pic_stat_s *stat = (const nvenc_pic_stat_s *)(st + 4);
+    /* the status starts with picture_index, the value of method 0x704 */
+    const nvenc_pic_stat_s *stat = envideo_map_get_cpu_addr(priv->status);
     uint8_t headers[256];
     size_t hlen = 0, bytes;
     int err;
