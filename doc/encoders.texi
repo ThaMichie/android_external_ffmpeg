@@ -4409,6 +4409,29 @@ than zero, then for P frames the value set by max_frame_size is ignored.
 dia size for the iterative motion estimation
 @end table
 
+@section h264_envideo
+
+H.264 encoder for the NVENC engine of the NVIDIA Tegra X1 (Tegra210), through the
+envideo library on mainline Linux (host1x / tegra-drm).
+
+The encoder only accepts envideo hardware frames in NV12, such as frames decoded with
+@code{-hwaccel envideo -hwaccel_output_format envideo} or uploaded with the
+@code{hwupload} filter. It writes Constrained Baseline H.264 with CAVLC and one slice per
+picture, with I and P pictures (no B-frames on this engine).
+
+@subsection Options
+
+@table @option
+@item qp
+Constant quantiser for I and P pictures (0-51, default 26).
+
+@item idr_interval
+Distance in I-frames between IDR pictures (default 0: every I-frame is an IDR).
+
+@item async_depth
+Number of pictures in flight on the engine (default 2).
+@end table
+
 @section VAAPI encoders
 
 Wrappers for hardware encoders accessible via VAAPI.
