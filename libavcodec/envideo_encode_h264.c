@@ -29,6 +29,9 @@
 
 #include <envideo/classes/nvenc_drv.h>
 
+#include <math.h>
+
+#include "libavutil/avassert.h"
 #include "libavutil/opt.h"
 
 #include "cbs.h"
@@ -51,7 +54,11 @@
 typedef struct EnvideoEncodeH264Picture {
     int frame_num;
     int idr_pic_id;
+    int qp;                          /* chosen by the rate control */
+    double rc_bits;                  /* bits the rate control expects for it */
 } EnvideoEncodeH264Picture;
+
+enum { RC_CQP, RC_VBR, RC_CBR, RC_CBR_FD };
 
 typedef struct EnvideoEncodeH264Context {
     FFEnvideoEncodeContext common;   /* must be first */
@@ -66,6 +73,19 @@ typedef struct EnvideoEncodeH264Context {
      */
     int fw_rc, fw_rc_rows, fw_rc_unit, isize_ratio;
     double init_bpp;
+    int rc;                          /* -1 auto, else RC_* */
+
+    /*
+     * Driver rate control, in place of the firmware's own: the
+     * firmware codes each picture at a constant QP chosen here from a leaky-bucket buffer
+     * model and a per-type complexity estimate (bits x quantiser step).
+     */
+    int rc_mode;
+    double rc_c[2];                  /* complexity of I and P pictures */
+    int rc_seen[2];
+    int rc_qp[2];                    /* last QP per type */
+    double rc_fill;                  /* buffer fullness, bits */
+    double rc_pending;               /* expected bits of pictures on the engine */
 
     FFHWBaseEncodeH264 units;
     CodedBitstreamContext *cbc;
@@ -171,6 +191,110 @@ static void envideo_encode_h264_fill_me(nvenc_h264_me_control_s *me)
     me->mbc_mb_size = 110;
 }
 
+static double rc_qstep(int qp)
+{
+    return pow(2.0, (qp - 4) / 6.0);
+}
+
+static void rc_params(AVCodecContext *avctx, double *drain, double *buf)
+{
+    double fps  = avctx->framerate.num > 0 ? av_q2d(avctx->framerate) : 30.0;
+    double rate = avctx->bit_rate > 0 ? avctx->bit_rate : 2000000;
+    *drain = rate / fps;
+    *buf   = avctx->rc_buffer_size > 0 ? avctx->rc_buffer_size : rate;   /* default 1 s */
+}
+
+/*
+ * QP of the next picture. Budget: the GOP's bits spread over its pictures, I pictures weighted
+ * by the measured I/P complexity ratio; scaled toward a half-full buffer (gently for VBR) and
+ * capped so the buffer stays below 90 %. Read at issue time: bitrate and frame rate changes
+ * apply from the next picture.
+ */
+static int envideo_encode_h264_choose_qp(AVCodecContext *avctx, FFHWBaseEncodePicture *pic)
+{
+    EnvideoEncodeH264Context *ctx = avctx->priv_data;
+    EnvideoEncodeH264Picture *hp  = ff_envideo_encode_codec_priv(pic);
+    int t = pic->type == FF_HW_PICTURE_TYPE_P;
+    int qmin = avctx->qmin > 0 ? avctx->qmin : 10, qmax = avctx->qmax > 0 && avctx->qmax <= 51 ? avctx->qmax : 51;
+    double drain, buf, ratio, gop, mean_w, target, level, f;
+    int qp;
+
+    if (ctx->rc_mode == RC_CQP) {
+        hp->qp = ctx->qp;
+        return hp->qp;
+    }
+    rc_params(avctx, &drain, &buf);
+    ratio  = av_clipd(ctx->rc_c[0] / ctx->rc_c[1], 1.0, 20.0);
+    gop    = avctx->gop_size > 0 ? avctx->gop_size : 1e6;
+    mean_w = (ratio + (gop - 1)) / gop;
+    target = drain * (t ? 1.0 : ratio) / mean_w;
+
+    level  = ctx->rc_fill + ctx->rc_pending;
+    f      = 1.0 + (ctx->rc_mode == RC_VBR ? 0.5 : 1.0) * (0.5 * buf - level) / buf;
+    target *= av_clipd(f, 0.3, 2.0);
+    target = FFMIN(target, 0.9 * buf - level + drain);
+    target = FFMAX(target, 0.1 * drain);
+
+    qp = lrint(4 + 6 * log2(ctx->rc_c[t] / target));
+    if (ctx->rc_qp[t] >= 0 && level < 0.8 * buf)     /* no pumping unless the buffer is filling up */
+        qp = av_clip(qp, ctx->rc_qp[t] - 3, ctx->rc_qp[t] + 3);
+    /*
+     * I pictures at most 4 below the P pictures' QP (run s23: free I QP went down to 11 and
+     * overflowed the buffer at every GOP start)
+     */
+    if (!t && ctx->rc_qp[1] >= 0)
+        qp = FFMAX(qp, ctx->rc_qp[1] - 4);
+    qp = av_clip(qp, qmin, qmax);
+
+    ctx->rc_qp[t] = qp;
+    hp->qp        = qp;
+    hp->rc_bits   = ctx->rc_c[t] / rc_qstep(qp);
+    ctx->rc_pending += hp->rc_bits;
+    return qp;
+}
+
+/* a picture is done: learn its complexity, run the buffer, and pad (CBR_FD) on underflow */
+static int envideo_encode_h264_picture_done(AVCodecContext *avctx, FFHWBaseEncodePicture *pic,
+                                           const nvenc_pic_stat_s *stat)
+{
+    EnvideoEncodeH264Context *ctx = avctx->priv_data;
+    EnvideoEncodeH264Picture *hp  = ff_envideo_encode_codec_priv(pic);
+    int t = pic->type == FF_HW_PICTURE_TYPE_P;
+    double drain, buf, bits = stat->total_bit_count, c = bits * rc_qstep(hp->qp);
+    int filler = 0;
+
+    if (ctx->rc_mode == RC_CQP)
+        return 0;
+    rc_params(avctx, &drain, &buf);
+    ctx->rc_pending = FFMAX(0, ctx->rc_pending - hp->rc_bits);
+    ctx->rc_c[t]    = ctx->rc_seen[t] ? 0.5 * ctx->rc_c[t] + 0.5 * c : c;
+    ctx->rc_seen[t] = 1;
+
+    ctx->rc_fill += bits - drain;
+    if (ctx->rc_fill < 0) {
+        if (ctx->rc_mode == RC_CBR_FD && -ctx->rc_fill >= 6 * 8) {
+            filler = (int)ceil(-ctx->rc_fill / 8);
+            ctx->rc_fill += filler * 8.0;
+        }
+        ctx->rc_fill = FFMAX(ctx->rc_fill, 0);
+    }
+    if (ctx->rc_fill > buf)
+        av_log(avctx, AV_LOG_WARNING, "Picture %"PRId64": buffer overflow (%.0f of %.0f bits).\n",
+               pic->encode_order, ctx->rc_fill, buf);
+    av_log(avctx, AV_LOG_DEBUG, "rc: pic %"PRId64" qp %d bits %.0f expected %.0f fill %.0f filler %d\n",
+           pic->encode_order, hp->qp, bits, hp->rc_bits, ctx->rc_fill, filler);
+    return filler;
+}
+
+/* filler data NAL unit (type 12) of n bytes, 4-byte start code */
+static void envideo_encode_h264_write_filler(uint8_t *dst, size_t n)
+{
+    av_assert0(n >= 6);
+    memcpy(dst, "\0\0\0\1\x0c", 5);
+    memset(dst + 5, 0xff, n - 6);
+    dst[n - 1] = 0x80;
+}
+
 static void envideo_encode_h264_fill_setup(AVCodecContext *avctx, FFHWBaseEncodePicture *pic,
                                            uint8_t *base, const AVEnvideoFrame *in, int in_pitch)
 {
@@ -185,7 +309,7 @@ static void envideo_encode_h264_fill_setup(AVCodecContext *avctx, FFHWBaseEncode
     nvenc_h264_md_control_s    *md = (void *)(base + SETUP_OFF_MD);
     nvenc_h264_pic_control_s   *pc = &s->pic_control;
     int is_p = pic->type == FF_HW_PICTURE_TYPE_P;
-    int qp   = ctx->qp;
+    int qp   = envideo_encode_h264_choose_qp(avctx, pic);
 
     memset(base, 0, FF_ENVIDEO_ENC_SETUP_SIZE);
     s->magic = NVENC_MAGIC_5_0;
@@ -309,6 +433,8 @@ static const FFEnvideoEncodeType envideo_encode_type_h264 = {
     .fill_setup        = &envideo_encode_h264_fill_setup,
     .control_params    = &envideo_encode_h264_control_params,
     .write_headers     = &envideo_encode_h264_write_headers,
+    .picture_done      = &envideo_encode_h264_picture_done,
+    .write_filler      = &envideo_encode_h264_write_filler,
 };
 
 static int envideo_encode_h264_init_params(AVCodecContext *avctx)
@@ -396,6 +522,32 @@ static av_cold int envideo_encode_h264_init(AVCodecContext *avctx)
         }
     }
 
+    /*
+     * Rate control: the firmware's own (fw_rc, measured to miss its target: run s19), else the
+     * driver's for a bitrate (constant bitrate when the peak equals it), else constant QP.
+     */
+    ctx->rc_mode = ctx->fw_rc ? RC_CQP : ctx->rc >= 0 ? ctx->rc :
+                   avctx->bit_rate <= 0 ? RC_CQP :
+                   avctx->rc_max_rate > 0 && avctx->rc_max_rate <= avctx->bit_rate ? RC_CBR : RC_VBR;
+    if (ctx->rc_mode != RC_CQP && avctx->bit_rate <= 0) {
+        av_log(avctx, AV_LOG_ERROR, "Rate control needs a bitrate.\n");
+        return AVERROR(EINVAL);
+    }
+    /* starting complexities per pixel (run s18/s19 at QP 26); they adapt from the first pictures */
+    ctx->rc_c[0]  = 1.4  * avctx->width * avctx->height;
+    ctx->rc_c[1]  = 0.35 * avctx->width * avctx->height;
+    ctx->rc_qp[0] = ctx->rc_qp[1] = -1;
+    /*
+     * The decoder starts once its buffer is as full as the client says, else half full
+     * (run s23: starting from an empty encoder-side buffer spent that half at once)
+     */
+    {
+        double drain, buf;
+        rc_params(avctx, &drain, &buf);
+        ctx->rc_fill = avctx->rc_initial_buffer_occupancy > 0 ?
+                       FFMAX(0, buf - avctx->rc_initial_buffer_occupancy) : 0.5 * buf;
+    }
+
     err = ff_cbs_init(&ctx->cbc, AV_CODEC_ID_H264, avctx);
     if (err < 0)
         return err;
@@ -415,6 +567,12 @@ static const AVOption envideo_encode_h264_options[] = {
       OFFSET(common.base.async_depth), AV_OPT_TYPE_INT, { .i64 = 2 }, 1, MAX_ASYNC_DEPTH, FLAGS },
     { "qp", "Constant QP (I and P)", OFFSET(qp), AV_OPT_TYPE_INT, { .i64 = 26 }, 0, 51, FLAGS },
     /* firmware rate control, for measurement only (not a supported mode yet) */
+    { "rc", "Rate control (default: from the bitrate settings)", OFFSET(rc), AV_OPT_TYPE_INT, { .i64 = -1 }, -1, RC_CBR_FD, FLAGS, .unit = "rc" },
+        { "auto",   NULL, 0, AV_OPT_TYPE_CONST, { .i64 = -1 },        0, 0, FLAGS, .unit = "rc" },
+        { "cqp",    NULL, 0, AV_OPT_TYPE_CONST, { .i64 = RC_CQP },    0, 0, FLAGS, .unit = "rc" },
+        { "vbr",    NULL, 0, AV_OPT_TYPE_CONST, { .i64 = RC_VBR },    0, 0, FLAGS, .unit = "rc" },
+        { "cbr",    NULL, 0, AV_OPT_TYPE_CONST, { .i64 = RC_CBR },    0, 0, FLAGS, .unit = "rc" },
+        { "cbr_fd", NULL, 0, AV_OPT_TYPE_CONST, { .i64 = RC_CBR_FD }, 0, 0, FLAGS, .unit = "rc" },
     { "fw_rc", "Firmware RC mode (0 constant QP, 1-3 picture-level)", OFFSET(fw_rc), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 3, FLAGS },
     { "fw_rc_rows", "Firmware per-row QP (RC bit 0x10)", OFFSET(fw_rc_rows), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, FLAGS },
     { "fw_rc_unit", "Unit of R/Ravg: 0 bits per pixel, 1 bits per macroblock", OFFSET(fw_rc_unit), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 1, FLAGS },
