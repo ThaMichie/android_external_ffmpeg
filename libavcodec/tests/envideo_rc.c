@@ -35,17 +35,24 @@ static unsigned lcg(unsigned *s)
     return *s >> 8;
 }
 
-static double qstep(int qp)
-{
-    return pow(2.0, (qp - 4) / 6.0);
-}
+/* VP8's AC quantiser step per index (RFC 6386, ac_qlookup) */
+static const double vp8_qstep[128] = {
+      4,   5,   6,   7,   8,   9,  10,  11,  12,  13,  14,  15,  16,  17,  18,  19,
+     20,  21,  22,  23,  24,  25,  26,  27,  28,  29,  30,  31,  32,  33,  34,  35,
+     36,  37,  38,  39,  40,  41,  42,  43,  44,  45,  46,  47,  48,  49,  50,  51,
+     52,  53,  54,  55,  56,  57,  58,  60,  62,  64,  66,  68,  70,  72,  74,  76,
+     78,  80,  82,  84,  86,  88,  90,  92,  94,  96,  98, 100, 102, 104, 106, 108,
+    110, 112, 114, 116, 119, 122, 125, 128, 131, 134, 137, 140, 143, 146, 149, 152,
+    155, 158, 161, 164, 167, 170, 173, 177, 181, 185, 189, 193, 197, 201, 205, 209,
+    213, 217, 221, 225, 229, 234, 239, 245, 249, 254, 259, 264, 269, 274, 279, 284,
+};
 
 typedef struct Case {
     const char *name;
     FFEnvideoRCConfig cfg;
     int    pixels, pictures;
     double alpha;
-    int    eq_qp;            ///< QP at which a P picture takes its share of the bitrate
+    int    eq_qp;            ///< quantiser at which a P picture takes its share of the bitrate
     int    change_at;        ///< picture at which the bitrate changes, 0 for none
     double new_bitrate;
     double max_first, max_window, mean_tol;  ///< limits, as multiples of the bitrate
@@ -71,9 +78,9 @@ static int run(const Case *tc)
         }
         qp    = ff_envideo_rc_choose_qp(&rc, &cfg, is_p, &expected);
         noise = 0.9 + 0.2 * (lcg(&seed) % 1000) / 1000.0;
-        k     = tc->cfg.bitrate / tc->cfg.fps * pow(qstep(tc->eq_qp), tc->alpha) *
+        k     = tc->cfg.bitrate / tc->cfg.fps * pow(rc_qstep(&tc->cfg, tc->eq_qp), tc->alpha) *
                 (is_p ? 1.0 : 1.3) * noise;
-        bits[i] = k / pow(qstep(qp), tc->alpha);
+        bits[i] = k / pow(rc_qstep(&cfg, qp), tc->alpha);
         rate[i] = cfg.bitrate;
         ff_envideo_rc_done(&rc, &cfg, is_p, qp, expected, bits[i]);
     }
@@ -118,14 +125,17 @@ int main(void)
      */
     static const Case cases[] = {
         { "360p30 VBR 1 Mbit/s, I every 1 s",
-          { FF_ENVIDEO_RC_VBR, 1e6, 30, 1e6, 0, 30, 0, 0 }, 640 * 368, 300, 0.59,
+          { FF_ENVIDEO_RC_VBR, 1e6, 30, 1e6, 0, 30, 0, 0, NULL, 0 }, 640 * 368, 300, 0.59,
           40, 0, 0, 1.25, 10.0, 0.05 },
         { "1080p30 CBR 8 Mbit/s, I every 1 s",
-          { FF_ENVIDEO_RC_CBR, 8e6, 30, 8e6, 0, 30, 0, 0 }, 1920 * 1088, 300, 0.44,
+          { FF_ENVIDEO_RC_CBR, 8e6, 30, 8e6, 0, 30, 0, 0, NULL, 0 }, 1920 * 1088, 300, 0.44,
           45, 0, 0, 1.15, 1.15, 0.05 },
         { "720p30 CBR 4 -> 2 Mbit/s at 5 s",
-          { FF_ENVIDEO_RC_CBR, 4e6, 30, 4e6, 0, 30, 0, 0 }, 1280 * 720, 300, 0.5,
+          { FF_ENVIDEO_RC_CBR, 4e6, 30, 4e6, 0, 30, 0, 0, NULL, 0 }, 1280 * 720, 300, 0.5,
           30, 150, 2e6, 1.15, 1.15, 0.05 },
+        { "360p30 VP8 VBR 1 Mbit/s, key every 1 s",
+          { FF_ENVIDEO_RC_VBR, 1e6, 30, 1e6, 0, 30, 0, 0, vp8_qstep, 128 }, 640 * 368, 300, 0.59,
+          60, 0, 0, 1.25, 10.0, 0.05 },
     };
     int i, fail = 0;
 

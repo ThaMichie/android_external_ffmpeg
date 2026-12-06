@@ -22,9 +22,33 @@
 
 #include "envideo_rc.h"
 
-static double rc_qstep(int qp)
+static double rc_qstep(const FFEnvideoRCConfig *cfg, int q)
 {
-    return pow(2.0, (qp - 4) / 6.0);
+    return cfg->qstep_tab ? cfg->qstep_tab[q] : pow(2.0, (q - 4) / 6.0);
+}
+
+static int rc_q_count(const FFEnvideoRCConfig *cfg)
+{
+    return cfg->qstep_tab ? cfg->q_count : 52;
+}
+
+/*
+ * The rate control reasons in "log steps": 6 x log2 of the quantiser step, so one unit is one
+ * H.264 QP (step x 2^(1/6)) whatever the codec's quantiser index. For H.264 it is QP - 4.
+ */
+static double rc_logstep(const FFEnvideoRCConfig *cfg, int q)
+{
+    return 6.0 * log2(rc_qstep(cfg, q));
+}
+
+/* the index in [lo, hi] whose log step is nearest to l (the lowest index on a tie) */
+static int rc_q_nearest(const FFEnvideoRCConfig *cfg, double l, int lo, int hi)
+{
+    int q, best = lo;
+    for (q = lo + 1; q <= hi; q++)
+        if (fabs(rc_logstep(cfg, q) - l) < fabs(rc_logstep(cfg, best) - l))
+            best = q;
+    return best;
 }
 
 void ff_envideo_rc_params(const FFEnvideoRCConfig *cfg, double *drain, double *buf)
@@ -79,10 +103,10 @@ void ff_envideo_rc_init(FFEnvideoRC *rc, const FFEnvideoRCConfig *cfg, int pixel
 int ff_envideo_rc_choose_qp(FFEnvideoRC *rc, const FFEnvideoRCConfig *cfg, int is_p,
                             double *expected)
 {
-    int t = !!is_p;
-    int qmin = cfg->qmin > 0 ? cfg->qmin : 10;
-    int qmax = cfg->qmax > 0 && cfg->qmax <= 51 ? cfg->qmax : 51;
-    double drain, buf, ratio, gop, mean_w, target, level, f;
+    int t = !!is_p, n = rc_q_count(cfg);
+    int qmin = cfg->qmin > 0 ? cfg->qmin : cfg->qstep_tab ? 0 : 10;
+    int qmax = cfg->qmax > 0 && cfg->qmax < n ? cfg->qmax : n - 1;
+    double drain, buf, ratio, gop, mean_w, target, level, f, l;
     int qp;
 
     ff_envideo_rc_params(cfg, &drain, &buf);
@@ -105,29 +129,29 @@ int ff_envideo_rc_choose_qp(FFEnvideoRC *rc, const FFEnvideoRCConfig *cfg, int i
     target = FFMIN(target, 0.9 * buf - level + drain);
     target = FFMAX(target, 0.1 * drain);
 
-    qp = lrint(4 + 6 * log2(rc->c[t] / target));
+    l = 6 * log2(rc->c[t] / target);   /* the log step that meets the target */
     /*
-     * At most 3 below the last picture of the type: bits do not follow 1/qstep over a wide
-     * QP range (run rctrace-base, noisy texture: P at QP 31 took 24 kbit, the next one at
-     * QP 20 2.26 Mbit, 25x the estimate), so the estimate is only trusted near the QP it
-     * was measured at. Upward the same limit holds unless the buffer is filling up: then
-     * the QP rises as far as the buffer needs.
+     * At most 3 (log steps: H.264 QPs) below the last picture of the type: bits do not follow
+     * 1/qstep over a wide range (run rctrace-base, noisy texture: P at QP 31 took 24 kbit, the
+     * next one at QP 20 2.26 Mbit, 25x the estimate), so the estimate is only trusted near the
+     * step it was measured at. Upward the same limit holds unless the buffer is filling up:
+     * then the step rises as far as the buffer needs.
      */
     if (rc->qp[t] >= 0) {
-        qp = FFMAX(qp, rc->qp[t] - 3);
+        l = FFMAX(l, rc_logstep(cfg, rc->qp[t]) - 3);
         if (level < 0.8 * buf)
-            qp = FFMIN(qp, rc->qp[t] + 3);
+            l = FFMIN(l, rc_logstep(cfg, rc->qp[t]) + 3);
     }
     /*
-     * I pictures at most 4 below the P pictures' QP (run s23: free I QP went down to 11 and
+     * I pictures at most 4 below the P pictures' step (run s23: free I QP went down to 11 and
      * overflowed the buffer at every GOP start)
      */
     if (!t && rc->qp[1] >= 0)
-        qp = FFMAX(qp, rc->qp[1] - 4);
-    qp = av_clip(qp, qmin, qmax);
+        l = FFMAX(l, rc_logstep(cfg, rc->qp[1]) - 4);
+    qp = rc_q_nearest(cfg, l, qmin, qmax);
 
     rc->qp[t]    = qp;
-    *expected    = rc->c[t] / rc_qstep(qp);
+    *expected    = rc->c[t] / rc_qstep(cfg, qp);
     rc->pending += *expected;
     return qp;
 }
@@ -136,7 +160,7 @@ int ff_envideo_rc_done(FFEnvideoRC *rc, const FFEnvideoRCConfig *cfg, int is_p, 
                        double expected, double bits)
 {
     int t = !!is_p, filler = 0;
-    double drain, buf, c = bits * rc_qstep(qp);
+    double drain, buf, c = bits * rc_qstep(cfg, qp);
 
     ff_envideo_rc_params(cfg, &drain, &buf);
     rc->pending = FFMAX(0, rc->pending - expected);

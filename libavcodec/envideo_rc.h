@@ -43,7 +43,13 @@ typedef struct FFEnvideoRCConfig {
     double  buffer_size;    ///< the client's buffer in bits, 0 for 1 s of the bitrate
     double  initial_occupancy; ///< the client's initial decoder buffer occupancy, 0 if unset
     int64_t gop_size;       ///< pictures per GOP, <= 0 for one I picture only
-    int     qmin, qmax;
+    int     qmin, qmax;     ///< in the codec's quantiser units, <= 0 for the defaults
+    /**
+     * The codec's quantiser step per quantiser index (e.g. VP8's AC quantiser table), q_count
+     * entries, increasing. NULL for H.264's QP 0-51 (step 2^((QP-4)/6)).
+     */
+    const double *qstep_tab;
+    int     q_count;
 } FFEnvideoRCConfig;
 
 typedef struct FFEnvideoRC {
