@@ -97,9 +97,13 @@ typedef struct EnvideoDevicePriv {
 
     /* Pitch alignment VIC is given pitch-linear dma-buf sources with (uploads) */
     int vic_read_align;
+
+    /* VIC's filter struct, all zero (no filtering): created with the first VIC job */
+    EnvideoMap *vic_filter;
 } EnvideoDevicePriv;
 
 #define VIC_SETUP_OFF  0
+#define VIC_FILTER_SIZE 0x4000 /* as libdrm's VIC 4.0 test */
 #define VIC_CMDBUF_OFF FFALIGN(sizeof(VicConfigStruct), ENVIDEO_MAP_ALIGN)
 #define VIC_CMDBUF_MAX 0x1000
 #define VIC_MAP_SIZE   FFALIGN(VIC_CMDBUF_OFF + VIC_CMDBUF_MAX, 0x1000)
@@ -143,6 +147,8 @@ static void envideo_dev_uninit(AVHWDeviceContext *ctx) {
             priv->imports[i].map = NULL;
         }
         envideo_map_destroy(priv->staging);
+        envideo_map_destroy(priv->vic_filter);
+        priv->vic_filter = NULL;
         envideo_channel_destroy(priv->vic_channel);
         ff_mutex_destroy(&priv->staging_lock);
         priv->staging      = NULL;
@@ -684,6 +690,35 @@ fail:
  * staging_lock held (it serialises the VIC jobs). Used by the DRM PRIME downloads; the
  * staging transfers keep their own copy of the job until this path has been tested.
  */
+/*
+ * Point the job's filter struct at a zeroed buffer. Without it SET_FILTER_STRUCT_OFFSET stays
+ * 0 and VIC reads address 0 in some jobs (SMMU faults, vicsrd @0x0), although nothing here
+ * scales or filters. Called with staging_lock held.
+ */
+static int envideo_vic_push_filter(AVHWFramesContext *ctx, EnvideoCmdbuf *cmdbuf)
+{
+    EnvideoDevicePriv       *priv = ctx->device_ctx->hwctx;
+    AVEnvideoDeviceContext *hwctx = &priv->p;
+    int err;
+
+    if (!priv->vic_filter) {
+        err = envideo_map_create(hwctx->device, &priv->vic_filter, VIC_FILTER_SIZE, 0x1000,
+                                 EnvideoMap_CpuWriteCombine | EnvideoMap_GpuUncacheable |
+                                 EnvideoMap_LocationHost    | EnvideoMap_UsageFramebuffer);
+        if (err < 0)
+            return err;
+        memset(envideo_map_get_cpu_addr(priv->vic_filter), 0, VIC_FILTER_SIZE);
+        err = envideo_map_pin(priv->vic_filter, priv->vic_channel);
+        if (err < 0) {
+            envideo_map_destroy(priv->vic_filter);
+            priv->vic_filter = NULL;
+            return err;
+        }
+    }
+    return envideo_cmdbuf_push_reloc(cmdbuf, NVB0B6_VIDEO_COMPOSITOR_SET_FILTER_STRUCT_OFFSET,
+                                     priv->vic_filter, 0, EnvideoRelocType_Default, 8);
+}
+
 static int envideo_vic_run(AVHWFramesContext *ctx, int width, int height,
                            enum AVChromaLocation chroma_loc, EnvideoFence wait_fence,
                            EnvideoMap *in_map, const uint32_t in_off[3],
@@ -736,6 +771,7 @@ static int envideo_vic_run(AVHWFramesContext *ctx, int width, int height,
              DRF_NUM(B0B6_VIDEO_COMPOSITOR, _SET_CONTROL_PARAMS, _CONFIG_STRUCT_SIZE, sizeof(VicConfigStruct) >> 4)));
     VIC_PUSH(envideo_cmdbuf_push_reloc(cmdbuf, NVB0B6_VIDEO_COMPOSITOR_SET_CONFIG_STRUCT_OFFSET,
                                        job->input_map, VIC_SETUP_OFF, EnvideoRelocType_Default, 8));
+    VIC_PUSH(envideo_vic_push_filter(ctx, cmdbuf));
     /*
      * Luma, chroma (U), and V for three-plane layouts. In Y8___U8___V8_N420 VIC takes
      * the plane at the CHROMA_U_OFFSET method as V and the one at CHROMA_V_OFFSET as U
@@ -877,6 +913,7 @@ static int envideo_transfer_data_vic(AVHWFramesContext *ctx, AVFrame *dst, const
              DRF_NUM(B0B6_VIDEO_COMPOSITOR, _SET_CONTROL_PARAMS, _CONFIG_STRUCT_SIZE, sizeof(VicConfigStruct) >> 4)));
     VIC_PUSH(envideo_cmdbuf_push_reloc(cmdbuf, NVB0B6_VIDEO_COMPOSITOR_SET_CONFIG_STRUCT_OFFSET,
                                        job->input_map, VIC_SETUP_OFF, EnvideoRelocType_Default, 8));
+    VIC_PUSH(envideo_vic_push_filter(ctx, cmdbuf));
     for (i = 0; i < 2; ++i) {
         uint32_t hw_off = hwframe->data[i] - hwframe->data[0], st_off = i ? chroma_off : 0;
         VIC_PUSH(envideo_cmdbuf_push_reloc(cmdbuf, NVB0B6_VIDEO_COMPOSITOR_SET_SURFACE0_LUMA_OFFSET(0) + i * sizeof(uint32_t),
