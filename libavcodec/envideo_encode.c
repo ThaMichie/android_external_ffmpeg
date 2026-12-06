@@ -93,7 +93,7 @@ static int envideo_encode_issue(AVCodecContext *avctx, FFHWBaseEncodePicture *pi
     FFEnvideoEncodePicture *priv = pic->priv;
     AVEnvideoJob            *job = (AVEnvideoJob *)priv->job_ref->data;
     const AVFrame           *in  = pic->input_image;
-    const AVEnvideoFrame *evframe = (const AVEnvideoFrame *)in->buf[0]->data;
+    AVEnvideoFrame      *evframe = (AVEnvideoFrame *)in->buf[0]->data;
     EnvideoCmdbuf *cb = job->cmdbuf;
     int is_p = pic->type == FF_HW_PICTURE_TYPE_P;
 
@@ -108,7 +108,17 @@ static int envideo_encode_issue(AVCodecContext *avctx, FFHWBaseEncodePicture *pi
 #define VAL(m, v)    do { if (envideo_cmdbuf_push_value(cb, m, v) < 0) return AVERROR(EIO); } while (0)
 #define REL(m, t, o) do { if (envideo_cmdbuf_push_reloc(cb, m, t, o, EnvideoRelocType_Default, 8) < 0) \
                               return AVERROR(EIO); } while (0)
-    if (envideo_cmdbuf_clear(cb) < 0 || envideo_cmdbuf_begin(cb, EnvideoEngine_Nvenc) < 0)
+    if (envideo_cmdbuf_clear(cb) < 0)
+        return AVERROR(EIO);
+    /*
+     * The frame's last writer, e.g. a VIC upload, may still be running: start reading it
+     * only once that job is done.
+     */
+    if (evframe->fence && (envideo_cmdbuf_begin(cb, EnvideoEngine_Host) < 0 ||
+                           envideo_cmdbuf_wait_fence(cb, evframe->fence) < 0 ||
+                           envideo_cmdbuf_end(cb) < 0))
+        return AVERROR(EIO);
+    if (envideo_cmdbuf_begin(cb, EnvideoEngine_Nvenc) < 0)
         return AVERROR(EIO);
     VAL(NVENC_SET_APPLICATION_ID, ctx->codec->app_id);
     VAL(NVENC_SET_CONTROL_PARAMS, ctx->codec->control_params(avctx, pic));
@@ -147,6 +157,8 @@ static int envideo_encode_issue(AVCodecContext *avctx, FFHWBaseEncodePicture *pi
 #undef REL
     if (envideo_cmdbuf_end(cb) < 0 || envideo_channel_submit(ctx->channel, cb, &priv->fence) < 0)
         return AVERROR(EIO);
+    /* the next writer of this frame (e.g. an upload into it from the pool) waits for us */
+    evframe->fence = priv->fence;
     return 0;
 }
 
