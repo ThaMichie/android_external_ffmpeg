@@ -301,6 +301,15 @@ static int envideo_encode_h264_picture_done(AVCodecContext *avctx, FFHWBaseEncod
     ctx->rc_pending = FFMAX(0, ctx->rc_pending - hp->rc_bits);
     ctx->rc_c[t]    = ctx->rc_seen[t] ? 0.5 * ctx->rc_c[t] + 0.5 * c : c;
     ctx->rc_seen[t] = 1;
+    /*
+     * Until a P picture is measured, its complexity follows from the I picture's rather than
+     * the 1-per-pixel guess: with it too low, the first P pictures came out at QP 23-35 and
+     * several times their budget while the QP climbed 3 per picture (replay of a 360p VBR
+     * run: I/P complexity about 1.3). Halving rounds the guess toward too high, which the
+     * first P picture corrects by falling at most 3 QP.
+     */
+    if (!t && !ctx->rc_seen[1])
+        ctx->rc_c[1] = ctx->rc_c[0] / 1.5;
 
     ctx->rc_fill += bits - drain;
     if (ctx->rc_fill < 0) {
@@ -594,8 +603,14 @@ static av_cold int envideo_encode_h264_init(AVCodecContext *avctx)
     {
         double drain, buf;
         rc_params(avctx, &drain, &buf);
+        /*
+         * VBR steers toward a half-full buffer, so it starts there: from 10 % it took the
+         * difference as credit and spent it in the first second (replay of a 360p VBR run:
+         * first 1 s window 1.35x instead of 1.19x, 10 s mean 1.04x instead of 1.00x).
+         */
         ctx->rc_fill = avctx->rc_initial_buffer_occupancy > 0 ?
-                       FFMAX(0, buf - avctx->rc_initial_buffer_occupancy) : 0.1 * buf;
+                       FFMAX(0, buf - avctx->rc_initial_buffer_occupancy) :
+                       (ctx->rc_mode == RC_VBR ? 0.5 : 0.1) * buf;
     }
 
     err = ff_cbs_init(&ctx->cbc, AV_CODEC_ID_H264, avctx);
