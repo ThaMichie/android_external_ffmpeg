@@ -38,6 +38,7 @@
 #include "cbs_h264.h"
 #include "codec_internal.h"
 #include "envideo_encode.h"
+#include "envideo_rc.h"
 #include "h264.h"
 #include "hw_base_encode_h264.h"
 #include "hwconfig.h"
@@ -58,7 +59,12 @@ typedef struct EnvideoEncodeH264Picture {
     double rc_bits;                  /* bits the rate control expects for it */
 } EnvideoEncodeH264Picture;
 
-enum { RC_CQP, RC_VBR, RC_CBR, RC_CBR_FD };
+enum {
+    RC_CQP    = FF_ENVIDEO_RC_CQP,
+    RC_VBR    = FF_ENVIDEO_RC_VBR,
+    RC_CBR    = FF_ENVIDEO_RC_CBR,
+    RC_CBR_FD = FF_ENVIDEO_RC_CBR_FD,
+};
 
 typedef struct EnvideoEncodeH264Context {
     FFEnvideoEncodeContext common;   /* must be first */
@@ -82,12 +88,7 @@ typedef struct EnvideoEncodeH264Context {
      * model and a per-type complexity estimate (bits x quantiser step).
      */
     int rc_mode;
-    double rc_c[2];                  /* complexity of I and P pictures */
-    int rc_seen[2];
-    int rc_qp[2];                    /* last QP per type */
-    double rc_fill;                  /* buffer fullness, bits */
-    double rc_pending;               /* expected bits of pictures on the engine */
-    double rc_buf;                   /* buffer size the fullness refers to */
+    FFEnvideoRC rcs;                 /* rate control state (envideo_rc.c) */
 
     FFHWBaseEncodeH264 units;
     CodedBitstreamContext *cbc;
@@ -195,94 +196,41 @@ static void envideo_encode_h264_fill_me(nvenc_h264_me_control_s *me, int speed)
     me->mbc_mb_size = speed < 4 ? 110 : 54;       /* me_speed 4: half the search cache */
 }
 
-static double rc_qstep(int qp)
+/* the rate control's settings from the codec context, read again for every picture */
+static void envideo_encode_h264_rc_config(AVCodecContext *avctx, FFEnvideoRCConfig *cfg)
 {
-    return pow(2.0, (qp - 4) / 6.0);
-}
-
-static void rc_params(AVCodecContext *avctx, double *drain, double *buf)
-{
-    double fps  = avctx->framerate.num > 0 ? av_q2d(avctx->framerate) : 30.0;
-    double rate = avctx->bit_rate > 0 ? avctx->bit_rate : 2000000;
     EnvideoEncodeH264Context *ctx = avctx->priv_data;
-    *drain = rate / fps;
-    *buf   = avctx->rc_buffer_size > 0 ? avctx->rc_buffer_size : rate;   /* default 1 s */
-    /*
-     * Constant bitrate: no 1 s window may carry more than 15 % over the target (CDD 5.2; CTS
-     * VideoEncoderTargetBitrateTest checks every sliding 1 s window). A window can exceed the
-     * target by as much as the buffer fills up in it (at most 90 % of the buffer here), so
-     * model a buffer of 0.16 s of the bitrate, whatever larger one the caller allows.
-     */
-    if (ctx->rc_mode == RC_CBR || ctx->rc_mode == RC_CBR_FD)
-        *buf = FFMIN(*buf, 0.16 * rate);
+
+    *cfg = (FFEnvideoRCConfig){
+        .mode              = ctx->rc_mode,
+        .bitrate           = avctx->bit_rate > 0 ? avctx->bit_rate : 2000000,
+        .fps               = avctx->framerate.num > 0 ? av_q2d(avctx->framerate) : 30.0,
+        .buffer_size       = avctx->rc_buffer_size,
+        .initial_occupancy = avctx->rc_initial_buffer_occupancy,
+        .gop_size          = avctx->gop_size,
+        .qmin              = avctx->qmin,
+        .qmax              = avctx->qmax,
+    };
 }
 
 /*
- * QP of the next picture. Budget: the GOP's bits spread over its pictures, I pictures weighted
- * by the measured I/P complexity ratio; scaled toward a half-full buffer (gently for VBR) and
- * capped so the buffer stays below 90 %. Read at issue time: bitrate and frame rate changes
+ * QP of the next picture (envideo_rc.c). Read at issue time: bitrate and frame rate changes
  * apply from the next picture.
  */
 static int envideo_encode_h264_choose_qp(AVCodecContext *avctx, FFHWBaseEncodePicture *pic)
 {
     EnvideoEncodeH264Context *ctx = avctx->priv_data;
     EnvideoEncodeH264Picture *hp  = ff_envideo_encode_codec_priv(pic);
-    int t = pic->type == FF_HW_PICTURE_TYPE_P;
-    int qmin = avctx->qmin > 0 ? avctx->qmin : 10, qmax = avctx->qmax > 0 && avctx->qmax <= 51 ? avctx->qmax : 51;
-    double drain, buf, ratio, gop, mean_w, target, level, f;
-    int qp;
+    FFEnvideoRCConfig cfg;
 
     if (ctx->rc_mode == RC_CQP) {
         hp->qp = ctx->qp;
         return hp->qp;
     }
-    rc_params(avctx, &drain, &buf);
-    /*
-     * A new buffer size (the client changed the bitrate, and the buffer with it): keep the
-     * fullness as a share of the buffer (run s30: kept in bits, a 4 -> 2 Mbit/s change read
-     * as a full buffer and the next second came out at 1.4 Mbit/s)
-     */
-    if (ctx->rc_buf > 0 && buf != ctx->rc_buf) {
-        ctx->rc_fill *= buf / ctx->rc_buf;
-    }
-    ctx->rc_buf = buf;
-    ratio  = av_clipd(ctx->rc_c[0] / ctx->rc_c[1], 1.0, 20.0);
-    gop    = avctx->gop_size > 0 ? avctx->gop_size : 1e6;
-    mean_w = (ratio + (gop - 1)) / gop;
-    target = drain * (t ? 1.0 : ratio) / mean_w;
-
-    level  = ctx->rc_fill + ctx->rc_pending;
-    f      = 1.0 + (ctx->rc_mode == RC_VBR ? 0.5 : 1.0) * (0.5 * buf - level) / buf;
-    target *= av_clipd(f, 0.3, 2.0);
-    target = FFMIN(target, 0.9 * buf - level + drain);
-    target = FFMAX(target, 0.1 * drain);
-
-    qp = lrint(4 + 6 * log2(ctx->rc_c[t] / target));
-    /*
-     * At most 3 below the last picture of the type: bits do not follow 1/qstep over a wide
-     * QP range (run rctrace-base, noisy texture: P at QP 31 took 24 kbit, the next one at
-     * QP 20 2.26 Mbit, 25x the estimate), so the estimate is only trusted near the QP it
-     * was measured at. Upward the same limit holds unless the buffer is filling up: then
-     * the QP rises as far as the buffer needs.
-     */
-    if (ctx->rc_qp[t] >= 0) {
-        qp = FFMAX(qp, ctx->rc_qp[t] - 3);
-        if (level < 0.8 * buf)
-            qp = FFMIN(qp, ctx->rc_qp[t] + 3);
-    }
-    /*
-     * I pictures at most 4 below the P pictures' QP (run s23: free I QP went down to 11 and
-     * overflowed the buffer at every GOP start)
-     */
-    if (!t && ctx->rc_qp[1] >= 0)
-        qp = FFMAX(qp, ctx->rc_qp[1] - 4);
-    qp = av_clip(qp, qmin, qmax);
-
-    ctx->rc_qp[t] = qp;
-    hp->qp        = qp;
-    hp->rc_bits   = ctx->rc_c[t] / rc_qstep(qp);
-    ctx->rc_pending += hp->rc_bits;
-    return qp;
+    envideo_encode_h264_rc_config(avctx, &cfg);
+    hp->qp = ff_envideo_rc_choose_qp(&ctx->rcs, &cfg, pic->type == FF_HW_PICTURE_TYPE_P,
+                                     &hp->rc_bits);
+    return hp->qp;
 }
 
 /* a picture is done: learn its complexity, run the buffer, and pad (CBR_FD) on underflow */
@@ -291,39 +239,21 @@ static int envideo_encode_h264_picture_done(AVCodecContext *avctx, FFHWBaseEncod
 {
     EnvideoEncodeH264Context *ctx = avctx->priv_data;
     EnvideoEncodeH264Picture *hp  = ff_envideo_encode_codec_priv(pic);
-    int t = pic->type == FF_HW_PICTURE_TYPE_P;
-    double drain, buf, bits = stat->total_bit_count, c = bits * rc_qstep(hp->qp);
-    int filler = 0;
+    FFEnvideoRCConfig cfg;
+    double bits = stat->total_bit_count, drain, buf;
+    int filler;
 
     if (ctx->rc_mode == RC_CQP)
         return 0;
-    rc_params(avctx, &drain, &buf);
-    ctx->rc_pending = FFMAX(0, ctx->rc_pending - hp->rc_bits);
-    ctx->rc_c[t]    = ctx->rc_seen[t] ? 0.5 * ctx->rc_c[t] + 0.5 * c : c;
-    ctx->rc_seen[t] = 1;
-    /*
-     * Until a P picture is measured, its complexity follows from the I picture's rather than
-     * the 1-per-pixel guess: with it too low, the first P pictures came out at QP 23-35 and
-     * several times their budget while the QP climbed 3 per picture (replay of a 360p VBR
-     * run: I/P complexity about 1.3). Halving rounds the guess toward too high, which the
-     * first P picture corrects by falling at most 3 QP.
-     */
-    if (!t && !ctx->rc_seen[1])
-        ctx->rc_c[1] = ctx->rc_c[0] / 1.5;
-
-    ctx->rc_fill += bits - drain;
-    if (ctx->rc_fill < 0) {
-        if (ctx->rc_mode == RC_CBR_FD && -ctx->rc_fill >= 6 * 8) {
-            filler = (int)ceil(-ctx->rc_fill / 8);
-            ctx->rc_fill += filler * 8.0;
-        }
-        ctx->rc_fill = FFMAX(ctx->rc_fill, 0);
-    }
-    if (ctx->rc_fill > buf)
+    envideo_encode_h264_rc_config(avctx, &cfg);
+    filler = ff_envideo_rc_done(&ctx->rcs, &cfg, pic->type == FF_HW_PICTURE_TYPE_P, hp->qp,
+                                hp->rc_bits, bits);
+    ff_envideo_rc_params(&cfg, &drain, &buf);
+    if (ctx->rcs.fill > buf)
         av_log(avctx, AV_LOG_WARNING, "Picture %"PRId64": buffer overflow (%.0f of %.0f bits).\n",
-               pic->encode_order, ctx->rc_fill, buf);
+               pic->encode_order, ctx->rcs.fill, buf);
     av_log(avctx, AV_LOG_DEBUG, "rc: pic %"PRId64" qp %d bits %.0f expected %.0f fill %.0f filler %d\n",
-           pic->encode_order, hp->qp, bits, hp->rc_bits, ctx->rc_fill, filler);
+           pic->encode_order, hp->qp, bits, hp->rc_bits, ctx->rcs.fill, filler);
     return filler;
 }
 
@@ -580,37 +510,10 @@ static av_cold int envideo_encode_h264_init(AVCodecContext *avctx)
         av_log(avctx, AV_LOG_ERROR, "Rate control needs a bitrate.\n");
         return AVERROR(EINVAL);
     }
-    /*
-     * Starting complexities per pixel (bits x qstep), on the high side: too low a guess codes
-     * the first pictures at too low a QP and overfills the buffer (run s30, QCIF: 2.8x more
-     * than the 320x240-based guess; run rctrace-base, 1080p noisy texture: the first IDR
-     * measured 9.0 per pixel against a guess of 4.0 and took 1.84 Mbit for a 0.82 Mbit
-     * budget); too high costs one IDR some quality. The first IDR's QP thus follows from the
-     * bitrate per pixel: its budget is the buffer's free part plus one picture. They adapt
-     * from the first pictures.
-     */
-    ctx->rc_c[0]  = 10.0 * avctx->width * avctx->height;
-    ctx->rc_c[1]  = 1.0 * avctx->width * avctx->height;
-    ctx->rc_qp[0] = ctx->rc_qp[1] = -1;
-    /*
-     * The decoder starts once its buffer is as full as the client says, else 90 % full (the
-     * usual HRD initial delay, as x264 and libavcodec's rate control start): the encoder-side
-     * buffer holds 10 %, and the first IDR may use the other 80 % plus its own picture's
-     * drain. A 1 s window still exceeds the target by at most the 90 % swing of the buffer
-     * (0.16 s for CBR: 14.4 %). Run s23 (half of a 1 s buffer spent at once from empty)
-     * predates the 0.16 s CBR buffer.
-     */
-    {
-        double drain, buf;
-        rc_params(avctx, &drain, &buf);
-        /*
-         * VBR steers toward a half-full buffer, so it starts there: from 10 % it took the
-         * difference as credit and spent it in the first second (replay of a 360p VBR run:
-         * first 1 s window 1.35x instead of 1.19x, 10 s mean 1.04x instead of 1.00x).
-         */
-        ctx->rc_fill = avctx->rc_initial_buffer_occupancy > 0 ?
-                       FFMAX(0, buf - avctx->rc_initial_buffer_occupancy) :
-                       (ctx->rc_mode == RC_VBR ? 0.5 : 0.1) * buf;
+    {   /* starting complexities and buffer level: envideo_rc.c */
+        FFEnvideoRCConfig cfg;
+        envideo_encode_h264_rc_config(avctx, &cfg);
+        ff_envideo_rc_init(&ctx->rcs, &cfg, avctx->width * avctx->height);
     }
 
     err = ff_cbs_init(&ctx->cbc, AV_CODEC_ID_H264, avctx);
