@@ -337,6 +337,17 @@ int ff_envideo_encode_write_extradata(AVCodecContext *avctx, size_t max_len)
 int ff_envideo_encode_close(AVCodecContext *avctx)
 {
     FFEnvideoEncodeContext *ctx = avctx->priv_data;
+    FFHWBaseEncodePicture *pic, *next;
+
+    /* ff_hw_base_encode_close() frees the pictures still queued (the
+     * references among them) without the encoder's free callback, so
+     * release their jobs and buffers here first, as vaapi_encode does.
+     * A job left referenced keeps the whole job pool alive after close,
+     * and with it the device's DRM file and the channels' syncpoints. */
+    for (pic = ctx->base.pic_start; pic; pic = next) {
+        next = pic->next;
+        envideo_encode_free_picture(avctx, pic);
+    }
 
     ff_hw_base_encode_close(&ctx->base);
     while (ctx->nb_spare > 0) {
